@@ -1,6 +1,6 @@
 # romcom
 
-Turns a ROM you own into **one playable `.html` file**. 💀
+Turns a ROM you own into **one playable `.html` file**. 
 
 ```
 romcom game.sfc        # -> game.html, open it in a browser and play
