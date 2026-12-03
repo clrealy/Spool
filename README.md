@@ -1,6 +1,6 @@
 # spool
 
-Pack ROMs you own into `.spl` files and play them in **SpoolLoader**, one HTML page with the emulator built in. Works offline.
+Pack ROMs and PS1 discs you own into `.spl` files (xz-compressed) and play them in **SpoolLoader**, one HTML page with the emulator built in. Works offline.
 
 ```
 spool pack game.sfc       # -> game.spl
@@ -21,7 +21,9 @@ or by hand: put `spool` and `loader-template.html` in the same folder (e.g. `~/.
 ## Commands
 
 ```
-spool pack game.gba [-o x.spl] [--title "Name"] [--core segaMD]
+spool pack game.gba [-o x.spl] [--title "Name"] [--core segaMD] [--compress xz|deflate|none]
+spool pack game.cue                  # PS1: the .cue + every .bin it lists, one .spl
+spool pack game.chd                  # PS1 as one CHD (smallest)
 spool info game.spl                  # what's inside
 spool unpack game.spl                # get the original ROM back (sha1 checked)
 spool loader [--cores snes,gba,n64]  # build SpoolLoader.html (default: every system)
@@ -54,13 +56,24 @@ spool --list                         # supported systems
 | 6 | magic `SPOOL\x01` |
 | 4 | header length, little-endian uint32 |
 | N | header, UTF-8 JSON: `v`, `name`, `core`, `file`, `size`, `sha1`, `z` |
-| rest | the ROM, zlib-compressed (`z: "deflate"`) or raw (`z: "none"`) |
+| rest | the payload, compressed per `z`: `xz` (default), `deflate` or `none`. The payload is the ROM, or for a multi-file disc an uncompressed zip of its files (`file` ends in `.zip`, `files` lists them) |
+
+## PlayStation
+
+- Works with `.chd`, `.cue` + `.bin`, `.pbp`, `.m3u` (multi-disc), `.ccd`/`.img` and `.iso`. Point spool at the `.cue` (or one of its `.bin`s) and every file of the disc goes into the `.spl`.
+- **CHD is the best**: one file, already compressed (spool stores it as-is, xz can't shrink it). `chdman createcd -i game.cue -o game.chd` makes one.
+- No BIOS needed. PCSX-ReARMed has a built-in HLE BIOS, but some games want a real one.
+- PS1 discs are big (up to ~700 MB), so use a `.spl` + SpoolLoader for them. A single-page `spool html` of a whole disc will be too much for most browsers.
+
+## Compression
+
+`.spl` files are xz-compressed by default (OoT: 32 MB → 21.9 MB, deflate gets 25.3 MB). xz is slower to pack (~16 s for 32 MB), so `--compress deflate` is there if you want it fast. Files that are already compressed (CHD, PBP) are stored as-is. SpoolLoader reads all three, and old deflate spools still work.
 
 ## Supported systems
 
-NES, SNES, Game Boy / Color, Game Boy Advance, Nintendo 64, Nintendo DS, Genesis / Mega Drive, Master System, Game Gear, 32X, PC Engine / TurboGrafx, Atari 2600, Atari 7800, Atari Lynx, WonderSwan, Neo Geo Pocket, Virtual Boy, ColecoVision.
+NES, SNES, Game Boy / Color, Game Boy Advance, Nintendo 64, Nintendo DS, Genesis / Mega Drive, Master System, Game Gear, 32X, PC Engine / TurboGrafx, Atari 2600, Atari 7800, Atari Lynx, WonderSwan, Neo Geo Pocket, Virtual Boy, ColecoVision, PlayStation.
 
-Disc-based systems (PS1, GameCube, etc.) aren't supported.
+Other disc systems (PS2, GameCube, Saturn, etc.) aren't supported. EmulatorJS has no PS2 core.
 
 ## Notes
 
@@ -75,4 +88,4 @@ spool doesn't come with any games. Only use ROMs you dumped from carts you own.
 
 ## License
 
-MIT. EmulatorJS is GPL-3.0. `spool loader` downloads it from npm and builds it into the HTML it makes, so a SpoolLoader you share carries GPL-3.0 code (source: https://github.com/EmulatorJS/EmulatorJS).
+MIT. SpoolLoader includes xzwasm (MIT, Steve Sanderson) with xz-embedded (public domain) to read xz spools. EmulatorJS is GPL-3.0. `spool loader` downloads it from npm and builds it into the HTML it makes, so a SpoolLoader you share carries GPL-3.0 code (source: https://github.com/EmulatorJS/EmulatorJS).

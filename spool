@@ -2,9 +2,11 @@
 """
 spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
 
-  spool pack game.sfc            -> game.spl
+  spool pack game.sfc            -> game.spl (xz-compressed)
   spool pack game.gba -o x.spl --title "My Game"
   spool pack weird.bin --core segaMD
+  spool pack game.cue            # PS1: the .cue and every .bin it lists go in one .spl
+  spool pack game.chd            # PS1 as one CHD file (smallest, recommended)
   spool info game.spl            # what's inside
   spool unpack game.spl          # get the original ROM back (sha1 checked)
   spool html game.sfc            # one .html that plays offline (the old romcom)
@@ -15,12 +17,14 @@ spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
   spool --list                   # supported systems
 
 .spl format (v1):
-  6 bytes   magic  b"SPOOL\\x01"
+  6 bytes   magic  b"SPOOL\x01"
   4 bytes   header length, little-endian uint32
-  N bytes   header, UTF-8 JSON: {"v","name","core","file","size","sha1","z"}
-  rest      the ROM, zlib-compressed ("z": "deflate") or raw ("z": "none")
+  N bytes   header, UTF-8 JSON: {"v","name","core","file","size","sha1","z"} (+ "files" for discs)
+  rest      the payload, compressed per "z": "xz" (default), "deflate" (older spools) or "none".
+            The payload is the ROM itself, or for a multi-file disc (.cue + .bins, .m3u)
+            an uncompressed zip of them ("file" ends in .zip, "files" lists what's inside).
 """
-import argparse, hashlib, json, os, struct, sys, zlib
+import argparse, hashlib, io, json, lzma, os, struct, sys, zipfile, zlib
 
 MAGIC = b"SPOOL\x01"
 VERSION = 1
@@ -36,6 +40,9 @@ EXT_CORES = {
     "pce": "pce", "a26": "atari2600", "a78": "atari7800",
     "lnx": "lynx", "ws": "ws", "wsc": "ws", "ngp": "ngp", "ngc": "ngp",
     "vb": "vb", "col": "coleco",
+    # PlayStation discs (.bin is checked separately, Genesis ROMs use .bin too)
+    "chd": "psx", "cue": "psx", "m3u": "psx", "pbp": "psx", "ccd": "psx",
+    "img": "psx", "iso": "psx", "toc": "psx",
 }
 CORE_NAMES = {
     "nes": "NES", "snes": "SNES", "gb": "Game Boy / Color",
@@ -44,8 +51,12 @@ CORE_NAMES = {
     "sega32x": "32X", "pce": "PC Engine / TurboGrafx", "atari2600": "Atari 2600",
     "atari7800": "Atari 7800", "lynx": "Atari Lynx", "ws": "WonderSwan",
     "ngp": "Neo Geo Pocket", "vb": "Virtual Boy", "coleco": "ColecoVision",
+    "psx": "PlayStation",
 }
-DISC = {"iso", "bin", "cue", "chd", "cso", "rvz", "wbfs", "xci", "nsp", "gcm"}
+DISC = {"cso", "rvz", "wbfs", "xci", "nsp", "gcm", "gdi", "cdi"}  # still not supported
+ALREADY_SMALL = {"chd", "pbp"}  # compressed formats, xz can't shrink them
+COMPRESSORS = ("xz", "deflate", "none")
+CD_SYNC = b"\x00" + b"\xff" * 10 + b"\x00"  # start of every raw CD sector
 
 def die(msg):
     sys.exit(f"✗ {msg}")
@@ -57,8 +68,83 @@ def sniff(data: bytes):
     if data[0x04:0x08] == b"\x24\xff\xae\x51": return "gba"
     if data[0x104:0x108] == b"\xce\xed\x66\x66":
         return "gb"  # GB and GBC both
-
+    if data[:12] == CD_SYNC: return "psx"  # raw CD image (.bin)
+    if data[:8] == b"MComprHD": return "psx"  # CHD
     return None
+
+# ── compression ─────────────────────────────────────────────────────────────
+def compress(data, how):
+    if how == "xz":
+        # CRC32 check: the browser decoder (xz-embedded) always supports it
+        return lzma.compress(data, format=lzma.FORMAT_XZ, check=lzma.CHECK_CRC32,
+                             preset=9 | lzma.PRESET_EXTREME)
+    if how == "deflate":
+        return zlib.compress(data, 9)
+    return data
+
+def decompress(body, how):
+    if how == "xz": return lzma.decompress(body, format=lzma.FORMAT_XZ)
+    if how == "deflate": return zlib.decompress(body)
+    if how == "none": return body
+    die(f"unknown compression '{how}' (update spool)")
+
+def worth_compressing(data):
+    """skip a slow xz pass over data that won't shrink (CHD, already-zipped stuff)"""
+    if len(data) < 8 << 20: return True
+    sample = data[:4 << 20]
+    return len(zlib.compress(sample, 1)) < 0.95 * len(sample)
+
+# ── PS1 discs: gather the .cue/.m3u and every file it points at ─────────────
+def cue_files(cue_path):
+    base, out = os.path.dirname(cue_path), []
+    with open(cue_path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if line.upper().startswith("FILE "):
+                rest = line[5:].strip()
+                name = rest[1:rest.index('"', 1)] if rest.startswith('"') else rest.rsplit(" ", 1)[0]
+                out.append(os.path.join(base, name))
+    return out
+
+def disc_files(path):
+    """the disc file plus everything it references, in a stable order"""
+    ext = os.path.splitext(path)[1].lower()
+    files = [path]
+    if ext == ".cue":
+        files += cue_files(path)
+    elif ext == ".m3u":
+        base = os.path.dirname(path)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"): continue
+                p = os.path.join(base, line); files.append(p)
+                if p.lower().endswith(".cue") and os.path.isfile(p): files += cue_files(p)
+    elif ext == ".ccd":
+        stem = os.path.splitext(path)[0]
+        files += [stem + e for e in (".img", ".sub") if os.path.isfile(stem + e)]
+    elif ext == ".bin":
+        # a .bin that a .cue next to it points at: pack the whole disc from that .cue
+        base = os.path.dirname(path) or "."
+        for n in sorted(os.listdir(base)):
+            c = os.path.join(base, n)
+            if n.lower().endswith(".cue") and os.path.abspath(path) in map(os.path.abspath, cue_files(c)):
+                return disc_files(c)
+    missing = [p for p in files if not os.path.isfile(p)]
+    if missing: die("missing disc file(s): " + ", ".join(os.path.basename(m) for m in missing))
+    seen, out = set(), []
+    for p in files:
+        k = os.path.abspath(p)
+        if k not in seen: seen.add(k); out.append(p)
+    return out
+
+def stored_zip(paths):
+    """pack files into an uncompressed zip (the real compression is xz around it)"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+        for p in paths:
+            z.write(p, arcname=os.path.basename(p))
+    return buf.getvalue()
 
 def read_spl(path):
     with open(path, "rb") as f:
@@ -67,64 +153,96 @@ def read_spl(path):
         die(f"{path} isn't a .spl file (or it's from a newer spool)")
     (hlen,) = struct.unpack("<I", blob[6:10])
     head = json.loads(blob[10:10 + hlen].decode("utf-8"))
-    body = blob[10 + hlen:]
-    rom = zlib.decompress(body) if head.get("z") == "deflate" else body
-    if hashlib.sha1(rom).hexdigest() != head.get("sha1"):
+    payload = decompress(blob[10 + hlen:], head.get("z", "none"))
+    if hashlib.sha1(payload).hexdigest() != head.get("sha1"):
         die(f"{path} is corrupted (sha1 doesn't match)")
-    return head, rom, len(blob)
+    return head, payload, len(blob)
 
-def make_spl(rom_path, core=None, title=None):
-    """ROM file -> (.spl bytes, header). Shared by pack and html."""
+def make_spl(rom_path, core=None, title=None, how="xz", say=print):
+    """ROM/disc file -> (.spl bytes, header). Shared by pack, html and the GUI."""
     if not os.path.isfile(rom_path): die(f"not found: {rom_path}")
+    if how not in COMPRESSORS: die(f"--compress must be one of {', '.join(COMPRESSORS)}")
     ext = os.path.splitext(rom_path)[1].lstrip(".").lower()
     if ext in ("zip", "7z", "rar"): die("unzip it first, I need the raw ROM file")
     if ext == "spl": die("that's already a .spl 💀")
     if ext in DISC and not core:
-        die("disc / modern console images aren't supported, cartridge systems only (see --list)")
+        die(f".{ext} isn't supported (PS1 is: .chd, .cue/.bin, .pbp, .m3u). See --list")
     with open(rom_path, "rb") as f:
-        rom = f.read()
-    core = core or EXT_CORES.get(ext) or sniff(rom)
+        head_bytes = f.read(0x200)
+    core = core or EXT_CORES.get(ext) or sniff(head_bytes)
     if core == "gbc": core = "gb"
     if not core: die(f"can't tell what system .{ext} is. Use --core (see --list)")
-    if core not in CORE_NAMES: print(f"! '{core}' isn't in my list, packing it anyway")
-    body = zlib.compress(rom, 9)
-    z = "deflate"
-    if len(body) >= len(rom):  # already compressed ROM, don't bother
-        body, z = rom, "none"
+    if core not in CORE_NAMES: say(f"! '{core}' isn't in my list, packing it anyway")
+
+    files = disc_files(rom_path) if core == "psx" else [rom_path]
+    if len(files) > 1:
+        payload = stored_zip(files)
+        fname = os.path.splitext(os.path.basename(rom_path))[0] + ".zip"
+    else:
+        with open(rom_path, "rb") as f:
+            payload = f.read()
+        fname = os.path.basename(rom_path)
+
+    if how != "none" and (ext in ALREADY_SMALL or not worth_compressing(payload)):
+        how = "none"
+    if how == "xz" and len(payload) > 64 << 20:
+        say(f"  xz-ing {len(payload)/1048576:.0f} MB, this takes a bit…")
+    body = compress(payload, how)
+    if len(body) >= len(payload):  # didn't help, store it raw
+        body, how = payload, "none"
     head = {
         "v": VERSION,
         "name": title or os.path.splitext(os.path.basename(rom_path))[0].replace("_", " ").strip(),
         "core": core,
-        "file": os.path.basename(rom_path),
-        "size": len(rom),
-        "sha1": hashlib.sha1(rom).hexdigest(),
-        "z": z,
+        "file": fname,
+        "size": len(payload),
+        "sha1": hashlib.sha1(payload).hexdigest(),
+        "z": how,
     }
+    if len(files) > 1:
+        head["files"] = [os.path.basename(p) for p in files]
     hb = json.dumps(head, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return MAGIC + struct.pack("<I", len(hb)) + hb + body, head
 
 def cmd_pack(a):
-    blob, head = make_spl(a.rom, a.core, a.title)
+    blob, head = make_spl(a.rom, a.core, a.title, getattr(a, "compress", "xz") or "xz")
     out = a.output or os.path.splitext(a.rom)[0] + ".spl"
     with open(out, "wb") as f:
         f.write(blob)
+    extra = f", {len(head['files'])} files" if "files" in head else ""
     print(f"✓ {CORE_NAMES.get(head['core'], head['core'])} → {out} "
-          f"({head['size']/1048576:.1f} MB → {len(blob)/1048576:.1f} MB, {100*len(blob)/head['size']:.0f}%)")
+          f"({head['size']/1048576:.1f} MB → {len(blob)/1048576:.1f} MB, "
+          f"{100*len(blob)/head['size']:.0f}%, {head['z']}{extra})")
 
 def cmd_info(a):
-    head, rom, total = read_spl(a.spl)
+    head, payload, total = read_spl(a.spl)
     print(f"  name   {head['name']}")
     print(f"  system {CORE_NAMES.get(head['core'], head['core'])} ({head['core']})")
     print(f"  file   {head['file']}")
-    print(f"  size   {head['size']/1048576:.1f} MB ROM, {total/1048576:.1f} MB .spl ({head['z']})")
+    for n in head.get("files", []):
+        print(f"           {n}")
+    print(f"  size   {head['size']/1048576:.1f} MB inside, {total/1048576:.1f} MB .spl ({head['z']})")
     print(f"  sha1   {head['sha1']} ✓")
 
 def cmd_unpack(a):
-    head, rom, _ = read_spl(a.spl)
-    out = a.output or os.path.join(os.path.dirname(a.spl) or ".", head["file"])
+    head, payload, _ = read_spl(a.spl)
+    where = os.path.dirname(a.spl) or "."
+    if "files" in head:  # multi-file disc: unpack the zip into a folder
+        out = a.output or os.path.join(where, os.path.splitext(head["file"])[0])
+        with zipfile.ZipFile(io.BytesIO(payload)) as z:
+            for n in z.namelist():
+                dest = os.path.join(out, os.path.basename(n))
+                if os.path.exists(dest) and not a.force: die(f"{dest} already exists (use -f)")
+            os.makedirs(out, exist_ok=True)
+            for n in z.namelist():
+                with open(os.path.join(out, os.path.basename(n)), "wb") as f:
+                    f.write(z.read(n))
+        print(f"✓ {out}/ ({len(head['files'])} files, sha1 ok)")
+        return
+    out = a.output or os.path.join(where, head["file"])
     if os.path.exists(out) and not a.force: die(f"{out} already exists (use -f)")
     with open(out, "wb") as f:
-        f.write(rom)
+        f.write(payload)
     print(f"✓ {out} (sha1 ok)")
 
 # ── spool loader: build SpoolLoader.html with the emulator baked in ─────────
@@ -136,7 +254,7 @@ SYSTEM_CORE = {  # system -> the core EmulatorJS picks first for it
     "segaGG": "genesis_plus_gx", "segaMS": "smsplus", "sega32x": "picodrive",
     "pce": "mednafen_pce", "atari2600": "stella2014", "atari7800": "prosystem",
     "lynx": "handy", "ws": "mednafen_wswan", "ngp": "mednafen_ngp",
-    "vb": "beetle_vb", "coleco": "gearcoleco",
+    "vb": "beetle_vb", "coleco": "gearcoleco", "psx": "pcsx_rearmed",
 }
 SHARED = {  # name EmulatorJS asks for -> (path inside the emulatorjs package, mime)
     "emulator.js": ("data/src/emulator.js", "text/javascript"),
@@ -236,7 +354,9 @@ def cmd_wrap(a):
 
 def cmd_html(a):
     """the old romcom: one ROM -> one .html that plays offline, emulator included"""
-    blob, head = make_spl(a.rom, a.core, a.title)
+    blob, head = make_spl(a.rom, a.core, a.title, getattr(a, "compress", "xz") or "xz")
+    if len(blob) > 150 << 20:
+        print(f"! {len(blob)/1048576:.0f} MB of game in one page: browsers may choke. A .spl + SpoolLoader handles big discs better")
     svg = wants_svg(a)
     w, h = parse_size(a.size) if a.size else (None, None)
     out = a.output or os.path.splitext(a.rom)[0] + (".svg" if svg else ".html")
@@ -376,7 +496,11 @@ def cmd_gui(a):
     def row(p):
         c = guess_core(p)
         sysname = CORE_NAMES.get(c, c) if c else "?? pick a system"
-        return f"{os.path.basename(p):<44.44} {sysname:<20} {os.path.getsize(p)/1048576:6.1f} MB"
+        size = os.path.getsize(p)
+        if c == "psx":  # a .cue is tiny, count the whole disc
+            try: size = sum(os.path.getsize(f) for f in disc_files(p))
+            except SystemExit: sysname = "PlayStation (files missing)"
+        return f"{os.path.basename(p):<44.44} {sysname:<20} {size/1048576:6.1f} MB"
 
     def refresh():
         lb.delete(0, "end")
@@ -391,7 +515,7 @@ def cmd_gui(a):
             if os.path.isfile(p) and p not in roms: roms.append(p)
         refresh()
 
-    exts = " ".join("*." + e for e in EXT_CORES)
+    exts = " ".join("*." + e for e in list(EXT_CORES) + ["bin"])
     btns = ttk.Frame(conv); btns.pack(fill="x")
     ttk.Button(btns, text="Add ROMs…", command=lambda: add(filedialog.askopenfilenames(
         title="Pick ROMs", filetypes=[("ROMs", exts), ("Everything", "*")]))).pack(side="left")
@@ -416,6 +540,11 @@ def cmd_gui(a):
     ttk.Combobox(opts, textvariable=sysv, values=choices, state="readonly", width=34,
                  font=MONO).grid(row=1, column=1, sticky="w")
 
+    ttk.Label(opts, text="Compress", style="Sec.TLabel").grid(row=6, column=0, sticky="w", pady=3)
+    compv = tk.StringVar(value="xz")
+    cf = ttk.Frame(opts); cf.grid(row=6, column=1, sticky="w")
+    for v, t in (("xz", "xz (smallest)"), ("deflate", "deflate (fastest)"), ("none", "none")):
+        ttk.Radiobutton(cf, text=t, value=v, variable=compv).pack(side="left", padx=(0, 12))
     ttk.Label(opts, text="Title", style="Sec.TLabel").grid(row=2, column=0, sticky="w", pady=3)
     titlev = tk.StringVar()
     title_e = ttk.Entry(opts, textvariable=titlev, font=MONO); title_e.grid(row=2, column=1, sticky="we")
@@ -486,6 +615,7 @@ def cmd_gui(a):
     def convert():
         items = list(roms); m = mode.get(); force = None if sysv.get() == "Auto" else sysv.get().rsplit("(", 1)[1].rstrip(")")
         title = titlev.get().strip() if len(items) == 1 else None
+        how = compv.get()
         outdir = outv.get().strip()
         if m == "svg" and sizev.get().strip():
             try: parse_size(sizev.get().strip())  # fail early on a bad size
@@ -499,9 +629,9 @@ def cmd_gui(a):
                 say(f"→ {os.path.basename(p)}")
                 try:
                     if m == "spl":
-                        cmd_pack(argparse.Namespace(rom=p, output=out, core=force, title=title))
+                        cmd_pack(argparse.Namespace(rom=p, output=out, core=force, title=title, compress=how))
                     else:
-                        cmd_html(argparse.Namespace(rom=p, output=out, core=force, title=title,
+                        cmd_html(argparse.Namespace(rom=p, output=out, core=force, title=title, compress=how,
                                                     svg=(m == "svg"), size=sizev.get().strip() or None))
                     say(f"✓ {out} ({os.path.getsize(out)/1048576:.1f} MB)", "ok"); ok += 1
                 except SystemExit as e:
@@ -536,12 +666,14 @@ def main():
     p = sub.add_parser("pack", help="ROM → .spl")
     p.add_argument("rom"); p.add_argument("-o", "--output")
     p.add_argument("--core", help="force a system (see --list)"); p.add_argument("--title")
+    p.add_argument("--compress", choices=COMPRESSORS, default="xz", help="default xz (smallest)")
     i = sub.add_parser("info", help="show what's in a .spl"); i.add_argument("spl")
     u = sub.add_parser("unpack", help=".spl → ROM")
     u.add_argument("spl"); u.add_argument("-o", "--output"); u.add_argument("-f", "--force", action="store_true")
     h = sub.add_parser("html", help="ROM → one playable offline .html (what romcom used to do)")
     h.add_argument("rom"); h.add_argument("-o", "--output")
     h.add_argument("--core", help="force a system (see --list)"); h.add_argument("--title")
+    h.add_argument("--compress", choices=COMPRESSORS, default="xz", help="default xz (smallest)")
     h.add_argument("--svg", action="store_true", help="make an .svg instead of an .html (or just -o game.svg)")
     h.add_argument("--size", help="fixed SVG size, like 640x480 (default: fills the window)")
     wr = sub.add_parser("wrap", help="wrap any existing .html into an .svg, no ROM needed")
@@ -563,7 +695,7 @@ def main():
 
     if a.list:
         for c, n in CORE_NAMES.items():
-            exts = ", ".join("." + e for e, cc in EXT_CORES.items() if cc == c)
+            exts = ", ".join(["." + e for e, cc in EXT_CORES.items() if cc == c] + ([".bin"] if c == "psx" else []))
             print(f"  {c:<10} {n:<24} {exts}")
         return
     {"pack": cmd_pack, "info": cmd_info, "unpack": cmd_unpack, "loader": cmd_loader, "html": cmd_html, "wrap": cmd_wrap, "gui": cmd_gui}.get(a.cmd, lambda _: ap.print_help())(a)
