@@ -21,7 +21,7 @@
   #msg.bad{color:var(--bad)}
   h2{font:600 14px var(--mono);color:var(--dim);margin:18px 0 8px}
   #lib{display:flex;flex-direction:column;border:1px solid var(--edge);border-radius:4px}
-  #lib:empty::before{content:"no spools yet. Drop a .spl up there 🧵";display:block;padding:14px;color:var(--dim)}
+  #lib:empty::before{content:"no spools yet. Drop a .spl up there";display:block;padding:14px;color:var(--dim)}
   .row{display:flex;align-items:center;gap:10px;padding:8px 10px;border-top:1px solid var(--edge)}
   .row:first-child{border-top:0}
   .row:hover{background:var(--panel)}
@@ -53,7 +53,7 @@
   <div id="msg"></div>
   <h2>Your spools</h2>
   <div id="lib"></div>
-  <footer>Spools stay in this browser (IndexedDB). Nothing gets uploaded. <span id="embinfo">The emulator core loads from cdn.emulatorjs.org the first time you play each system.</span><div id="credit">made by <b>somebody</b> 🧵</div></footer>
+  <footer>Spools stay in this browser (IndexedDB). Nothing gets uploaded. <span id="embinfo">The emulator core loads from cdn.emulatorjs.org the first time you play each system.</span><div id="credit">made by <b>somebody</b></div></footer>
 </div>
 <button id="back" title="back to library">← library</button>
 <div id="game"><div id="ejs"></div></div>
