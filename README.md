@@ -50,6 +50,15 @@ spool --list                         # supported systems
 
 `spool-mime.xml` makes file managers call `.spl` files **Spool ROM** (`application/x-spool`). GURT installs it for you. By hand: `xdg-mime install --novendor spool-mime.xml`.
 
+## Saves, backups and updates
+
+- In-game saves and save states stay in your browser (IndexedDB), and each game keeps its own controls and settings.
+- **Back up library + saves** downloads one `.spoolbak` file with your spools, saves, save states and emulator settings. Open a new SpoolLoader, hit **Restore a backup** (or drop the `.spoolbak` on it), and it's all there. That's how you move to a new version, browser or computer.
+- **Update check (Google Drive):** if you share SpoolLoader from Drive, build it with
+  `spool loader --drive "https://drive.google.com/file/d/…/view" --drive-key YOUR_KEY`
+  (or fill in the Drive fields in `spool gui`). When the Drive file changes, SpoolLoader shows a "new SpoolLoader is out" banner that links to it. To update the file without changing the link: Drive → right-click → File information → Manage versions → Upload new version.
+- The key: Google Cloud console → new project → enable the **Google Drive API** → Credentials → Create API key, then restrict it to the Drive API. It only reads public info about files shared with "anyone with the link".
+
 ## .spl format (v1)
 
 | bytes | what |

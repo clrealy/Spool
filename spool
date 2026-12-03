@@ -341,9 +341,23 @@ def find_template():
             return p
     die("can't find loader-template.html (it ships next to spool)")
 
+def drive_id(link):
+    """file id out of any Google Drive share link (or a bare id)"""
+    import re
+    m = re.search(r"/d/([A-Za-z0-9_-]{20,})", link) or re.search(r"[?&]id=([A-Za-z0-9_-]{20,})", link) \
+        or re.fullmatch(r"([A-Za-z0-9_-]{20,})", link.strip())
+    if not m: die(f"can't find a Drive file id in {link}")
+    return m.group(1)
+
+def drive_cfg(link, key):
+    if not link: return None
+    if not key: die("--drive needs --drive-key too (a Google API key with the Drive API on, see the README)")
+    fid = drive_id(link)
+    return {"id": fid, "key": key, "link": link if link.startswith("http") else f"https://drive.google.com/file/d/{fid}/view"}
+
 def cmd_loader(a):
     want = list(SYSTEM_CORE) if a.cores == "all" else [c.strip() for c in a.cores.split(",") if c.strip()]
-    build_loader(want, a.output)
+    build_loader(want, a.output, drive=drive_cfg(a.drive, a.drive_key))
 
 # ── SVG output (from romcom) ────────────────────────────────────────────────
 def to_svg(page, title, w=None, h=None):
@@ -409,7 +423,7 @@ def cmd_html(a):
     print(f"✓ {CORE_NAMES.get(head['core'], head['core'])} → {out} "
           f"({os.path.getsize(out)/1048576:.1f} MB, plays offline)")
 
-def build_loader(want, output, game=None, quiet=False):
+def build_loader(want, output, game=None, quiet=False, drive=None):
     import base64
     want = ["gb" if c == "gbc" else c for c in want]
     bad = [c for c in want if c not in SYSTEM_CORE]
@@ -443,12 +457,17 @@ def build_loader(want, output, game=None, quiet=False):
     if game is not None:
         files["game.spl"] = (game, "application/octet-stream")
         manifest["game"] = True
+    if drive:
+        manifest["drive"] = drive
     tags = "\n".join(
         f'<script type="application/x-spool-file" data-name="{n}" data-mime="{m}">'
         f'{base64.b64encode(b).decode()}</script>'
         for n, (b, m) in files.items())
     out_html = (html_t.replace("/*SPOOL_MANIFEST*/null", json.dumps(manifest, separators=(",", ":")))
                        .replace("<!--SPOOL_FILES-->", tags))
+    # a fingerprint of this exact build, so the update check can tell versions apart
+    build = hashlib.sha1(out_html.encode("utf-8")).hexdigest()[:12]
+    out_html = out_html.replace('/*SPOOL_BUILD*/"dev"', json.dumps(build))
     if output is None:
         return out_html
     with open(output, "w", encoding="utf-8") as f:
@@ -618,6 +637,13 @@ def cmd_gui(a):
     ttk.Button(lb2, text="None", command=lambda: [v.set(False) for v in corev.values()]).pack(side="left", padx=6)
     ttk.Label(ldr, text="Each system adds about 1 MB. Unticked ones still work, their core just comes from the internet.",
               style="Dim.TLabel", wraplength=680).pack(anchor="w", pady=(10, 0))
+    df = ttk.Frame(ldr); df.pack(fill="x", pady=(12, 0)); df.columnconfigure(1, weight=1)
+    ttk.Label(df, text="Drive link", style="Sec.TLabel").grid(row=0, column=0, sticky="w", pady=3, padx=(0, 12))
+    drivev = tk.StringVar(); ttk.Entry(df, textvariable=drivev, font=MONO).grid(row=0, column=1, sticky="we")
+    ttk.Label(df, text="API key", style="Sec.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+    keyv = tk.StringVar(); ttk.Entry(df, textvariable=keyv, font=MONO, show="•").grid(row=1, column=1, sticky="we")
+    ttk.Label(df, text="optional: where you share SpoolLoader from, so it can say when there's a new one",
+              style="Dim.TLabel").grid(row=2, column=1, sticky="w")
     lgo_f = ttk.Frame(ldr); lgo_f.pack(fill="x", pady=(12, 0))
     lgo = ttk.Button(lgo_f, text="Build SpoolLoader.html…", style="Go.TButton"); lgo.pack(side="left")
 
@@ -685,12 +711,14 @@ def cmd_gui(a):
 
     def build():
         pick = [s for s, v in corev.items() if v.get()]
+        try: drive = drive_cfg(drivev.get().strip(), keyv.get().strip())
+        except SystemExit as e: say(str(e).lstrip("✗ "), "bad"); return
         out = filedialog.asksaveasfilename(title="Save SpoolLoader", initialfile="SpoolLoader.html",
                                            defaultextension=".html", filetypes=[("HTML", "*.html")])
         if not out: return
         def job():
             say(f"building SpoolLoader with {len(pick)} system(s), first time downloads the cores…")
-            build_loader(pick, out)
+            build_loader(pick, out, drive=drive)
             say(f"✓ {out} ({os.path.getsize(out)/1048576:.1f} MB)", "ok")
         run_bg(job)
     lgo.config(command=build)
@@ -726,6 +754,8 @@ def main():
     l = sub.add_parser("loader", help="build SpoolLoader.html with the emulator built in")
     l.add_argument("-o", "--output", default="SpoolLoader.html")
     l.add_argument("--cores", default="all", help="all, or a list like snes,gba,n64")
+    l.add_argument("--drive", metavar="LINK", help="the Google Drive link you share SpoolLoader from: it'll say when that file changes")
+    l.add_argument("--drive-key", metavar="KEY", help="Google API key with the Drive API on (needed with --drive)")
     argv = sys.argv[1:]
     # romcom lives on inside spool: `romcom game.sfc` == `spool html game.sfc`
     if os.path.basename(sys.argv[0]) == "romcom" and argv and argv[0] not in ("-h", "--help", "--list"):

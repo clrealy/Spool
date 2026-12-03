@@ -39,20 +39,31 @@
   #back:hover{opacity:1}
   footer{margin-top:22px;color:var(--dim);font-size:12px;line-height:1.5}
   #credit{margin-top:14px;font-family:var(--mono)}
+  #update{display:none;align-items:center;gap:10px;border:1px solid var(--acc);border-radius:4px;padding:8px 10px;margin-bottom:14px;font-size:13px}
+  #update.show{display:flex}
+  #update span{flex:1}
+  #update a{color:#111;background:var(--acc);text-decoration:none;font:700 12px var(--mono);padding:5px 10px;border-radius:3px}
+  #tools{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
   #credit b{color:var(--acc);font-weight:600}
 </style>
 </head>
 <body>
 <div id="app">
+  <div id="update"><span>A new SpoolLoader is out. Back up first, then grab it and restore.</span><a id="updlink" href="#" target="_blank" rel="noopener">get it</a><button id="upddismiss" title="hide until the next update">×</button></div>
   <header><h1>Spool<b>Loader</b></h1><span>.spl player</span></header>
   <div id="drop" tabindex="0">
     <strong>Drop a .spl here</strong>
     <small>or tap to pick one · make them with <code>spool pack game.sfc</code></small>
-    <input id="pick" type="file" accept=".spl" multiple hidden>
+    <input id="pick" type="file" accept=".spl,.spoolbak" multiple hidden>
   </div>
   <div id="msg"></div>
   <h2>Your spools</h2>
   <div id="lib"></div>
+  <div id="tools">
+    <button id="bak">Back up library + saves</button>
+    <button id="res">Restore a backup…</button>
+    <input id="respick" type="file" accept=".spoolbak" hidden>
+  </div>
   <footer>Spools stay in this browser (IndexedDB). Nothing gets uploaded. <span id="embinfo">The emulator core loads from cdn.emulatorjs.org the first time you play each system.</span><div id="credit">made by <b>somebody</b></div></footer>
 </div>
 <button id="back" title="back to library">← library</button>
@@ -202,6 +213,7 @@ async function play(key) {
       EJS_pathtodata: CDN,
       EJS_startOnLoaded: true,
       EJS_color: "#ff5c8a",
+      EJS_gameID: parseInt(head.sha1.slice(0, 8), 16), // per-game settings + controls
       EJS_language: "en-US",
       EJS_disableAutoLang: false,
     };
@@ -223,9 +235,159 @@ async function play(key) {
   } catch (e) { msg(e.message, true); }
 }
 
+// ── backup / restore ────────────────────────────────────────────────────────
+// One .spoolbak file = your library + in-game saves + save states + emulator settings,
+// so moving to a new SpoolLoader (or a new browser) keeps everything.
+// Caches (downloaded cores, ROM cache) are left out, they come back on their own.
+const BAK_DBS = ["spoolloader", "/data/saves", "EmulatorJS-states"];
+const BAK_MAGIC = "SPOOLBAK1";
+const idbOpen = (name, ver, upgrade) => new Promise((ok, no) => {
+  const r = ver ? indexedDB.open(name, ver) : indexedDB.open(name);
+  if (upgrade) r.onupgradeneeded = () => upgrade(r.result, r.transaction);
+  r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+  r.onblocked = () => no(new Error("close other SpoolLoader tabs first"));
+});
+async function idbExists(name) {
+  if (indexedDB.databases) return (await indexedDB.databases()).some(d => d.name === name);
+  return true; // old browsers: just try it
+}
+// values can hold Blobs / ArrayBuffers / typed arrays / Dates: swap them for refs into a binary tail
+function enc(v, parts) {
+  if (v === null || typeof v !== "object") return v;
+  if (v instanceof Date) return {$d: v.getTime()};
+  if (v instanceof Blob) { parts.push(v); return {$b: parts.length - 1, t: v.type, n: v.name || null}; }
+  if (v instanceof ArrayBuffer) { parts.push(new Blob([v])); return {$ab: parts.length - 1}; }
+  if (ArrayBuffer.isView(v)) { parts.push(new Blob([new Uint8Array(v.buffer, v.byteOffset, v.byteLength)])); return {$ta: parts.length - 1, c: v.constructor.name}; }
+  if (Array.isArray(v)) return v.map(x => enc(x, parts));
+  const o = {}; for (const k in v) o[k] = enc(v[k], parts); return o;
+}
+function dec(v, blobs) {
+  if (v === null || typeof v !== "object") return v;
+  if (Array.isArray(v)) return v.map(x => dec(x, blobs));
+  if ("$d" in v) return new Date(v.$d);
+  if ("$b" in v) { const b = blobs[v.$b]; return v.n ? new File([b], v.n, {type: v.t}) : new Blob([b], {type: v.t}); }
+  if ("$ab" in v) return blobs[v.$ab].buffer.slice(blobs[v.$ab].byteOffset, blobs[v.$ab].byteOffset + blobs[v.$ab].byteLength);
+  if ("$ta" in v) { const u = blobs[v.$ta]; const C = self[v.c] || Uint8Array; return new C(u.buffer.slice(u.byteOffset, u.byteOffset + u.byteLength)); }
+  const o = {}; for (const k in v) o[k] = dec(v[k], blobs); return o;
+}
+async function dumpDb(name, parts) {
+  if (!(await idbExists(name))) return null;
+  const d = await idbOpen(name);
+  const out = {name, version: d.version, stores: []};
+  for (const sn of d.objectStoreNames) {
+    const st = d.transaction(sn, "readonly").objectStore(sn);
+    const meta = {name: sn, keyPath: st.keyPath, autoIncrement: st.autoIncrement,
+      indexes: [...st.indexNames].map(i => { const x = st.index(i); return {name: i, keyPath: x.keyPath, unique: x.unique, multiEntry: x.multiEntry}; }),
+      rows: []};
+    await new Promise((ok, no) => {
+      const c = st.openCursor();
+      c.onsuccess = () => { const cur = c.result; if (!cur) return ok(); meta.rows.push({k: enc(cur.key, parts), v: enc(cur.value, parts)}); cur.continue(); };
+      c.onerror = () => no(c.error);
+    });
+    out.stores.push(meta);
+  }
+  d.close();
+  return out;
+}
+async function makeBackup() {
+  const parts = [], dbs = [];
+  for (const n of BAK_DBS) { const x = await dumpDb(n, parts); if (x) dbs.push(x); }
+  const ls = {};
+  try { for (let i = 0; i < localStorage.length; i++) { const k = localStorage.key(i); if (/^(ejs|spool|\d+-)/.test(k)) ls[k] = localStorage.getItem(k); } } catch (e) {}
+  // the binary tail: each part's length so restore can slice them back out
+  const sizes = parts.map(p => p.size);
+  const head = new TextEncoder().encode(JSON.stringify({v: 1, made: new Date().toISOString(), from: BUILD, sizes, dbs, ls}));
+  const len = new Uint8Array(4); new DataView(len.buffer).setUint32(0, head.length, true);
+  return new Blob([BAK_MAGIC, len, head, ...parts], {type: "application/octet-stream"});
+}
+async function restoreBackup(file) {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  if (new TextDecoder().decode(buf.subarray(0, 9)) !== BAK_MAGIC) throw new Error("that's not a SpoolLoader backup");
+  const hlen = new DataView(buf.buffer, buf.byteOffset + 9, 4).getUint32(0, true);
+  const head = JSON.parse(new TextDecoder().decode(buf.subarray(13, 13 + hlen)));
+  if (head.v > 1) throw new Error("this backup is from a newer SpoolLoader");
+  const blobs = []; let off = 13 + hlen;
+  for (const n of head.sizes) { blobs.push(buf.subarray(off, off + n)); off += n; }
+  let rows = 0;
+  for (const db of head.dbs) {
+    // create whatever stores are missing (bumping the version if the db already exists)
+    const existed = await idbExists(db.name);
+    let d = await idbOpen(db.name, existed ? null : db.version, (nd) => makeStores(nd, db));
+    const missing = db.stores.filter(s => !d.objectStoreNames.contains(s.name));
+    if (missing.length) { const v = d.version + 1; d.close(); d = await idbOpen(db.name, v, (nd) => makeStores(nd, db)); }
+    for (const sm of db.stores) {
+      await new Promise((ok, no) => {
+        const t = d.transaction(sm.name, "readwrite"), st = t.objectStore(sm.name);
+        for (const r of sm.rows) { const v = dec(r.v, blobs); if (st.keyPath === null) st.put(v, dec(r.k, blobs)); else st.put(v); rows++; }
+        t.oncomplete = ok; t.onerror = () => no(t.error);
+      });
+    }
+    d.close();
+  }
+  try { for (const k in head.ls) localStorage.setItem(k, head.ls[k]); } catch (e) {}
+  if (dbp) { (await dbp).close(); dbp = null; } // reopen the library with the restored data
+  return {rows, made: head.made};
+}
+function makeStores(d, db) {
+  for (const s of db.stores) {
+    if (d.objectStoreNames.contains(s.name)) continue;
+    const st = d.createObjectStore(s.name, {keyPath: s.keyPath, autoIncrement: s.autoIncrement});
+    for (const i of s.indexes) st.createIndex(i.name, i.keyPath, {unique: i.unique, multiEntry: i.multiEntry});
+  }
+}
+async function doBackup() {
+  msg("packing up your library + saves…");
+  try {
+    const blob = await makeBackup();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "SpoolLoader-backup-" + new Date().toISOString().slice(0, 10) + ".spoolbak";
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    msg(`✓ backup saved (${mb(blob.size)}). Open it in the new SpoolLoader with "Restore a backup"`);
+  } catch (e) { msg("backup failed: " + e.message, true); }
+}
+async function doRestore(file) {
+  msg("restoring…");
+  try {
+    const r = await restoreBackup(file);
+    await render();
+    msg(`✓ restored ${r.rows} item(s) from ${r.made.slice(0, 10)}`);
+  } catch (e) { msg("restore failed: " + e.message, true); }
+}
+
+// ── update check (Google Drive) ─────────────────────────────────────────────
+// Asks the Drive API for the shared file's checksum. The first time this SpoolLoader
+// opens it remembers that checksum. If the Drive file changes later, show the banner.
+const BUILD = /*SPOOL_BUILD*/"dev";
+async function checkUpdate() {
+  const dr = MANIFEST && MANIFEST.drive;
+  if (!dr || !navigator.onLine) return;
+  let seen = {};
+  try { seen = JSON.parse(localStorage.getItem("spool-update") || "{}"); } catch (e) {}
+  try {
+    const r = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(dr.id)}?fields=md5Checksum,modifiedTime&supportsAllDrives=true&key=${encodeURIComponent(dr.key)}`);
+    if (!r.ok) return;
+    const f = await r.json();
+    const now = f.md5Checksum || f.modifiedTime;
+    if (!now) return;
+    if (seen.build !== BUILD) {           // a different SpoolLoader file than last time: start fresh
+      seen = {build: BUILD, md5: now};
+    } else if (seen.md5 !== now && seen.hidden !== now) {
+      $("#updlink").href = dr.link;
+      $("#update").classList.add("show");
+      $("#upddismiss").onclick = () => { seen.hidden = now; localStorage.setItem("spool-update", JSON.stringify(seen)); $("#update").classList.remove("show"); };
+    }
+    localStorage.setItem("spool-update", JSON.stringify(seen));
+  } catch (e) { /* offline or blocked: no banner, no fuss */ }
+}
+
 // ── UI wiring ───────────────────────────────────────────────────────────────
 async function takeFiles(files) {
   let last = null;
+  const baks = files.filter(f => /\.spoolbak$/i.test(f.name));
+  for (const f of baks) await doRestore(f);
+  files = files.filter(f => !baks.includes(f));
   for (const f of files) {
     try { last = await addFile(f); msg(`✓ added ${last.name}`); }
     catch (e) { msg(`${f.name}: ${e.message}`, true); }
@@ -240,6 +402,9 @@ pick.onchange = () => { takeFiles([...pick.files]); pick.value = ""; };
 for (const ev of ["dragenter", "dragover"]) document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); });
 for (const ev of ["dragleave", "drop"]) document.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); });
 document.addEventListener("drop", e => { if (!booted) takeFiles([...e.dataTransfer.files]); });
+$("#bak").onclick = doBackup;
+$("#res").onclick = () => $("#respick").click();
+$("#respick").onchange = () => { const f = $("#respick").files[0]; if (f) doRestore(f); $("#respick").value = ""; };
 $("#back").onclick = () => { history.replaceState(null, "", location.pathname); location.reload(); };
 
 if (MANIFEST) {
@@ -254,6 +419,7 @@ function boot() {
     return;
   }
   render();
+  checkUpdate();
   const m = location.hash.match(/^#play=([0-9a-f]{40})$/);
   if (m) play(m[1]);
 }
