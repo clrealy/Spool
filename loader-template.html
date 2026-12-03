@@ -38,6 +38,8 @@
   body.playing #back{display:block}
   #back:hover{opacity:1}
   footer{margin-top:22px;color:var(--dim);font-size:12px;line-height:1.5}
+  #credit{margin-top:14px;font-family:var(--mono)}
+  #credit b{color:var(--acc);font-weight:600}
 </style>
 </head>
 <body>
@@ -51,7 +53,7 @@
   <div id="msg"></div>
   <h2>Your spools</h2>
   <div id="lib"></div>
-  <footer>Spools stay in this browser (IndexedDB). Nothing gets uploaded. <span id="embinfo">The emulator core loads from cdn.emulatorjs.org the first time you play each system.</span></footer>
+  <footer>Spools stay in this browser (IndexedDB). Nothing gets uploaded. <span id="embinfo">The emulator core loads from cdn.emulatorjs.org the first time you play each system.</span><div id="credit">made by <b>somebody</b> 🧵</div></footer>
 </div>
 <button id="back" title="back to library">← library</button>
 <div id="game"><div id="ejs"></div></div>
