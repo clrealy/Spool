@@ -1,67 +1,69 @@
-# romcom
+# spool
 
-Turns a ROM you own into **one playable `.html` file**. 
+Pack ROMs you own into `.spl` files and play them in **SpoolLoader**, one HTML page with the emulator built in. Works offline.
 
 ```
-romcom game.sfc        # -> game.html, open it in a browser and play
+spool pack game.sfc       # -> game.spl
+spool loader              # -> SpoolLoader.html, open it and drop .spl files in
+spool html game.sfc       # -> game.html, one game in one page (what romcom used to do)
 ```
 
-The ROM gets packed into the page as base64, and [EmulatorJS](https://emulatorjs.org) (RetroArch cores compiled to WebAssembly) runs it. No server, no install, just one file.
+spool used to be **romcom**. The `romcom` command still works as an alias.
 
 ## Install
 
 ```
-curl -LO https://raw.githubusercontent.com/clrealy/romcom/main/romcom
-chmod +x romcom && mv romcom ~/.local/bin/
+gurt install spool
 ```
 
-Only needs `python3`, nothing else.
+or by hand: put `spool` and `loader-template.html` in the same folder (e.g. `~/.local/bin/`) and `chmod +x spool`. Only needs `python3`.
 
-## Usage
-
-```
-romcom game.gba                  # -> game.html next to the ROM
-romcom game.gba -o out.html      # pick the output name
-romcom weird.bin --core segaMD   # force a system
-romcom game.z64 --title "OoT"    # set the page title
-romcom --list                    # list supported systems
-```
-
-## SVG output
-
-romcom can also spit out an `.svg` with the game inside.
+## Commands
 
 ```
-romcom game.gba --svg                 # -> game.svg
-romcom game.gba -o game.svg           # same thing, the .svg extension is enough
-romcom game.gba --svg --size 640x480  # fixed size instead of filling the window
-romcom --wrap page.html               # wrap ANY html page into page.svg, no ROM needed
+spool pack game.gba [-o x.spl] [--title "Name"] [--core segaMD]
+spool info game.spl                  # what's inside
+spool unpack game.spl                # get the original ROM back (sha1 checked)
+spool loader [--cores snes,gba,n64]  # build SpoolLoader.html (default: every system)
+spool html game.gba [--svg] [--size 640x480]   # one game, one page (.html or .svg)
+spool wrap page.html [--size 640x480]          # wrap any HTML page in an .svg
+spool --list                         # supported systems
 ```
 
-The whole romcom page goes into an `<iframe srcdoc>` inside the SVG's `<foreignObject>`, so it runs exactly like the HTML version. `--wrap` works on old romcom `.html` files or any other self-contained page.
+`romcom game.sfc` is the same as `spool html game.sfc`, and `romcom --wrap page.html` is the same as `spool wrap page.html`.
 
-Catch: it only runs when you **open the .svg directly in a browser tab**. Used as an `<img>`, a CSS background, or uploaded somewhere that sanitizes SVGs (most sites do), the scripts get stripped and you just see a black box.
+## SpoolLoader
 
-The system comes from the file extension. If the extension is missing or wrong, romcom reads the ROM header to figure it out (NES, N64, GB/GBC, GBA, Genesis).
+- Drop in a `.spl` and it starts right away. Spools you add stay in a library on the page (in your browser's IndexedDB, never uploaded).
+- EmulatorJS 4.2.3 and the cores are inside the HTML, so nothing loads from the internet. A full loader is about 23 MB. `--cores` makes a smaller one, and systems that aren't built in get their core from the EmulatorJS CDN.
+- SpoolLoader has no games inside, so it's fine to share. `.spl` files and `spool html` pages do have the game inside, so keep those to yourself.
+
+## .spl format (v1)
+
+| bytes | what |
+|---|---|
+| 6 | magic `SPOOL\x01` |
+| 4 | header length, little-endian uint32 |
+| N | header, UTF-8 JSON: `v`, `name`, `core`, `file`, `size`, `sha1`, `z` |
+| rest | the ROM, zlib-compressed (`z: "deflate"`) or raw (`z: "none"`) |
 
 ## Supported systems
 
-NES, SNES, Game Boy, Game Boy Color, Game Boy Advance, Nintendo 64, Nintendo DS, Genesis / Mega Drive, Master System, Game Gear, 32X, PC Engine / TurboGrafx, Atari 2600, Atari 7800, Atari Lynx, WonderSwan, Neo Geo Pocket, Virtual Boy, ColecoVision.
+NES, SNES, Game Boy / Color, Game Boy Advance, Nintendo 64, Nintendo DS, Genesis / Mega Drive, Master System, Game Gear, 32X, PC Engine / TurboGrafx, Atari 2600, Atari 7800, Atari Lynx, WonderSwan, Neo Geo Pocket, Virtual Boy, ColecoVision.
 
-Disc-based systems (PS1, GameCube, etc.) aren't supported. Their images are way too big for one HTML file, and most of them need BIOS files.
+Disc-based systems (PS1, GameCube, etc.) aren't supported.
 
 ## Notes
 
-- **First open needs internet.** The emulator core loads from `cdn.emulatorjs.org`. The ROM itself is already in the file.
-- **Controls:** keyboard and gamepads both work. Use the controls button in the emulator's bottom bar to remap.
-- **Saves:** in-game saves and save states are stored in your browser, so clearing site data wipes them.
-- **Big ROMs = big files.** Base64 adds about a third, so a 32 MB N64 ROM turns into a ~43 MB HTML file.
-- Unzip ROMs first. romcom wants the raw file.
+- It's still emulation (EmulatorJS / RetroArch cores in WebAssembly), it just doesn't show the emulator.
+- Keyboard and gamepads both work. Remap with the controls button in the bottom bar.
+- Saves and save states are stored in your browser.
+- SVG output only runs when the `.svg` is opened directly in a browser tab. As an `<img>` or after a sanitized upload, scripts never run.
 
 ## Legal
 
-romcom doesn't come with any games. Only use ROMs you dumped from carts you own, and keep the HTML files it makes to yourself. A page with a commercial ROM inside is still that ROM, so don't host or share them.
+spool doesn't come with any games. Only use ROMs you dumped from carts you own.
 
 ## License
 
-MIT. EmulatorJS is GPL-3.0 and gets loaded from its CDN at runtime, so it isn't bundled in this repo.
+MIT. EmulatorJS is GPL-3.0. `spool loader` downloads it from npm and builds it into the HTML it makes, so a SpoolLoader you share carries GPL-3.0 code (source: https://github.com/EmulatorJS/EmulatorJS).
