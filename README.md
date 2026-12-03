@@ -43,6 +43,10 @@ spool --list                         # supported systems
 - EmulatorJS 4.2.3 and the cores are inside the HTML, so nothing loads from the internet. A full loader is about 23 MB. `--cores` makes a smaller one, and systems that aren't built in get their core from the EmulatorJS CDN.
 - SpoolLoader has no games inside, so it's fine to share. `.spl` files and `spool html` pages do have the game inside, so keep those to yourself.
 
+## File type
+
+`spool-mime.xml` makes file managers call `.spl` files **Spool ROM** (`application/x-spool`). GURT installs it for you. By hand: `xdg-mime install --novendor spool-mime.xml`.
+
 ## .spl format (v1)
 
 | bytes | what |

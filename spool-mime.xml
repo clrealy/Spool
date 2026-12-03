@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-spool">
+    <comment>Spool ROM</comment>
+    <acronym>SPL</acronym>
+    <expanded-acronym>Spool ROM</expanded-acronym>
+    <generic-icon name="application-x-executable"/>
+    <!-- .spl is also old Flash (FutureSplash): the magic + higher glob weight make ours win -->
+    <magic priority="90">
+      <match type="string" value="SPOOL\001" offset="0"/>
+    </magic>
+    <glob pattern="*.spl" weight="60"/>
+  </mime-type>
+</mime-info>
