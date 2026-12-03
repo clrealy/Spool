@@ -24,6 +24,7 @@ or by hand: put `spool` and `loader-template.html` in the same folder (e.g. `~/.
 spool pack game.gba [-o x.spl] [--title "Name"] [--core segaMD] [--compress xz|deflate|none]
 spool pack game.cue                  # PS1: the .cue + every .bin it lists, one .spl
 spool pack game.chd                  # PS1 as one CHD (smallest)
+spool pack game.zip                  # zipped ROMs and discs work, spool finds the game inside
 spool info game.spl                  # what's inside
 spool unpack game.spl                # get the original ROM back (sha1 checked)
 spool loader [--cores snes,gba,n64]  # build SpoolLoader.html (default: every system)

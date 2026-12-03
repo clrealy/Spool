@@ -7,6 +7,7 @@ spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
   spool pack weird.bin --core segaMD
   spool pack game.cue            # PS1: the .cue and every .bin it lists go in one .spl
   spool pack game.chd            # PS1 as one CHD file (smallest, recommended)
+  spool pack game.zip            # zipped ROMs/discs work too, spool finds the game inside
   spool info game.spl            # what's inside
   spool unpack game.spl          # get the original ROM back (sha1 checked)
   spool html game.sfc            # one .html that plays offline (the old romcom)
@@ -24,7 +25,7 @@ spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
             The payload is the ROM itself, or for a multi-file disc (.cue + .bins, .m3u)
             an uncompressed zip of them ("file" ends in .zip, "files" lists what's inside).
 """
-import argparse, hashlib, io, json, lzma, os, struct, sys, zipfile, zlib
+import argparse, hashlib, io, json, lzma, os, struct, sys, tempfile, zipfile, zlib
 
 MAGIC = b"SPOOL\x01"
 VERSION = 1
@@ -146,6 +147,30 @@ def stored_zip(paths):
             z.write(p, arcname=os.path.basename(p))
     return buf.getvalue()
 
+def zip_main(names):
+    """which file in a zip is the game: playlist > cue sheet > single-file disc > ROM"""
+    def ext(n): return os.path.splitext(n)[1].lstrip(".").lower()
+    for group in (("m3u",), ("cue", "ccd"), ("chd", "pbp", "iso")):
+        hits = [n for n in names if ext(n) in group]
+        if hits: return sorted(hits)[0]
+    roms = [n for n in names if ext(n) in EXT_CORES or ext(n) == "bin"]
+    if len(roms) == 1: return roms[0]
+    if not roms: return None
+    die("this zip has more than one game in it: " + ", ".join(os.path.basename(r) for r in roms[:6])
+        + ". Unzip it and pack them one at a time")
+
+def peek_zip_core(path):
+    """the GUI's guess for a zip, without extracting it"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = [n for n in z.namelist() if not n.endswith("/")]
+            main = zip_main(names)
+            if not main: return None
+            e = os.path.splitext(main)[1].lstrip(".").lower()
+            return EXT_CORES.get(e) or sniff(z.open(main).read(0x200))
+    except (zipfile.BadZipFile, OSError, SystemExit):
+        return None
+
 def read_spl(path):
     with open(path, "rb") as f:
         blob = f.read()
@@ -163,7 +188,23 @@ def make_spl(rom_path, core=None, title=None, how="xz", say=print):
     if not os.path.isfile(rom_path): die(f"not found: {rom_path}")
     if how not in COMPRESSORS: die(f"--compress must be one of {', '.join(COMPRESSORS)}")
     ext = os.path.splitext(rom_path)[1].lstrip(".").lower()
-    if ext in ("zip", "7z", "rar"): die("unzip it first, I need the raw ROM file")
+    if ext == "zip":
+        try:
+            zf = zipfile.ZipFile(rom_path)
+        except zipfile.BadZipFile:
+            die(f"{os.path.basename(rom_path)} isn't a working zip")
+        with zf, tempfile.TemporaryDirectory(prefix="spool-") as tmp:
+            names = [n for n in zf.namelist() if not n.endswith("/")]
+            main = zip_main(names)
+            if not main: die("no ROM or disc found in that zip (see --list for what spool knows)")
+            # everything goes flat into tmp (basename only: no ../ tricks), so a .cue finds its .bins
+            for n in names:
+                with zf.open(n) as src, open(os.path.join(tmp, os.path.basename(n)), "wb") as dst:
+                    while chunk := src.read(1 << 20): dst.write(chunk)
+            stem = os.path.splitext(os.path.basename(rom_path))[0].replace("_", " ").strip()
+            say(f"  unzipped {len(names)} file(s), packing {os.path.basename(main)}")
+            return make_spl(os.path.join(tmp, os.path.basename(main)), core, title or stem, how, say)
+    if ext in ("7z", "rar"): die(f"spool can't open .{ext} yet, extract it first (zips work)")
     if ext == "spl": die("that's already a .spl 💀")
     if ext in DISC and not core:
         die(f".{ext} isn't supported (PS1 is: .chd, .cue/.bin, .pbp, .m3u). See --list")
@@ -420,6 +461,7 @@ def build_loader(want, output, game=None, quiet=False):
 def guess_core(path):
     """best guess at a ROM's system without dying, for the GUI list"""
     ext = os.path.splitext(path)[1].lstrip(".").lower()
+    if ext == "zip": return peek_zip_core(path)
     if ext in EXT_CORES: return EXT_CORES[ext]
     try:
         with open(path, "rb") as f:
@@ -497,7 +539,7 @@ def cmd_gui(a):
         c = guess_core(p)
         sysname = CORE_NAMES.get(c, c) if c else "?? pick a system"
         size = os.path.getsize(p)
-        if c == "psx":  # a .cue is tiny, count the whole disc
+        if c == "psx" and not p.lower().endswith(".zip"):  # a .cue is tiny, count the whole disc
             try: size = sum(os.path.getsize(f) for f in disc_files(p))
             except SystemExit: sysname = "PlayStation (files missing)"
         return f"{os.path.basename(p):<44.44} {sysname:<20} {size/1048576:6.1f} MB"
@@ -515,7 +557,7 @@ def cmd_gui(a):
             if os.path.isfile(p) and p not in roms: roms.append(p)
         refresh()
 
-    exts = " ".join("*." + e for e in list(EXT_CORES) + ["bin"])
+    exts = " ".join("*." + e for e in list(EXT_CORES) + ["bin", "zip"])
     btns = ttk.Frame(conv); btns.pack(fill="x")
     ttk.Button(btns, text="Add ROMs…", command=lambda: add(filedialog.askopenfilenames(
         title="Pick ROMs", filetypes=[("ROMs", exts), ("Everything", "*")]))).pack(side="left")
