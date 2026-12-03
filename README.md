@@ -27,10 +27,15 @@ spool unpack game.spl                # get the original ROM back (sha1 checked)
 spool loader [--cores snes,gba,n64]  # build SpoolLoader.html (default: every system)
 spool html game.gba [--svg] [--size 640x480]   # one game, one page (.html or .svg)
 spool wrap page.html [--size 640x480]          # wrap any HTML page in an .svg
+spool gui [roms...]                  # converter app (needs python3-tk / tk)
 spool --list                         # supported systems
 ```
 
 `romcom game.sfc` is the same as `spool html game.sfc`, and `romcom --wrap page.html` is the same as `spool wrap page.html`.
+
+## Converter app
+
+`spool gui` opens Spool Converter: add ROMs, pick `.spl` / `.html` / `.svg`, hit Convert. Batch converts, auto-detects the system (or pick one), and has a tab that builds SpoolLoader with the systems you tick. Needs Tk (`python3-tk` on Debian/Ubuntu/Fedora, `tk` on Arch).
 
 ## SpoolLoader
 

@@ -10,6 +10,7 @@ spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
   spool html game.sfc            # one .html that plays offline (the old romcom)
   spool html game.gba --svg      # same thing as an .svg (or just -o game.svg)
   spool wrap page.html           # wrap any HTML page in an .svg
+  spool gui                      # the converter as a desktop app (needs python3-tk)
   spool loader                   # build SpoolLoader.html (emulator built in)
   spool --list                   # supported systems
 
@@ -295,6 +296,239 @@ def build_loader(want, output, game=None, quiet=False):
     names = ", ".join(CORE_NAMES.get(s, s) for s in manifest["cores"])
     print(f"✓ {output} ({os.path.getsize(output)/1048576:.1f} MB) works offline for: {names}")
 
+# ── spool gui: the converter as a desktop app (Tk, ships with python3-tk) ────
+def guess_core(path):
+    """best guess at a ROM's system without dying, for the GUI list"""
+    ext = os.path.splitext(path)[1].lstrip(".").lower()
+    if ext in EXT_CORES: return EXT_CORES[ext]
+    try:
+        with open(path, "rb") as f:
+            return sniff(f.read(0x200))
+    except OSError:
+        return None
+
+def cmd_gui(a):
+    try:
+        import tkinter as tk
+        from tkinter import ttk, filedialog, messagebox
+    except ImportError:
+        die("the GUI needs Tk: install python3-tk (or tk on Arch)")
+    import queue, threading, traceback
+
+    BG, PANEL, EDGE, FG, DIM, ACC = "#111111", "#1a1a1a", "#2c2c2c", "#e8e8e8", "#8a8a8a", "#ff5c8a"
+    MONO = ("DejaVu Sans Mono", 10)
+
+    root = tk.Tk()
+    root.title("Spool converter")
+    root.geometry("780x760")
+    root.minsize(640, 640)
+    root.configure(bg=BG)
+    st = ttk.Style(root)
+    st.theme_use("clam")
+    st.configure(".", background=BG, foreground=FG, fieldbackground=PANEL, bordercolor=EDGE,
+                 lightcolor=EDGE, darkcolor=EDGE, troughcolor=PANEL, focuscolor=ACC)
+    st.configure("TLabel", background=BG, foreground=FG)
+    st.configure("Dim.TLabel", foreground=DIM)
+    st.configure("Head.TLabel", font=("DejaVu Sans Mono", 20, "bold"))
+    st.configure("Acc.TLabel", font=("DejaVu Sans Mono", 20, "bold"), foreground=ACC)
+    st.configure("Sec.TLabel", font=("DejaVu Sans Mono", 11, "bold"), foreground=DIM)
+    st.configure("TButton", background=PANEL, foreground=FG, padding=(10, 4), font=MONO)
+    st.map("TButton", background=[("active", EDGE), ("disabled", BG)], foreground=[("disabled", DIM)])
+    st.configure("Go.TButton", background=ACC, foreground="#111111", font=("DejaVu Sans Mono", 11, "bold"))
+    st.map("Go.TButton", background=[("active", "#ff7aa0"), ("disabled", EDGE)])
+    st.configure("TRadiobutton", background=BG, foreground=FG, font=MONO, indicatorbackground=PANEL,
+                 indicatorforeground=ACC, indicatorcolor=PANEL, upperbordercolor=EDGE, lowerbordercolor=EDGE)
+    st.map("TRadiobutton", indicatorbackground=[("selected", ACC)], indicatorcolor=[("selected", ACC)],
+           indicatorforeground=[("selected", "#111111")], background=[("active", BG)])
+    st.configure("TCheckbutton", background=BG, foreground=FG, font=MONO, indicatorbackground=PANEL,
+                 indicatorforeground=ACC, indicatorcolor=PANEL, upperbordercolor=EDGE, lowerbordercolor=EDGE)
+    st.map("TCheckbutton", indicatorbackground=[("selected", ACC)], indicatorcolor=[("selected", ACC)],
+           indicatorforeground=[("selected", "#111111")], background=[("active", BG)])
+    st.configure("TEntry", foreground=FG, insertcolor=FG)
+    st.configure("TCombobox", foreground=FG, arrowcolor=FG)
+    st.map("TCombobox", fieldbackground=[("readonly", PANEL)], foreground=[("readonly", FG)])
+    st.configure("Horizontal.TProgressbar", background=ACC)
+    st.configure("TNotebook", background=BG, borderwidth=0)
+    st.configure("TNotebook.Tab", background=PANEL, foreground=DIM, padding=(12, 5), font=MONO)
+    st.map("TNotebook.Tab", background=[("selected", BG)], foreground=[("selected", ACC)])
+    root.option_add("*TCombobox*Listbox.background", PANEL)
+    root.option_add("*TCombobox*Listbox.foreground", FG)
+
+    head = ttk.Frame(root); head.pack(fill="x", padx=14, pady=(12, 6))
+    ttk.Label(head, text="Spool", style="Head.TLabel").pack(side="left")
+    ttk.Label(head, text="Converter", style="Acc.TLabel").pack(side="left")
+    ttk.Label(head, text="  made by somebody", style="Dim.TLabel").pack(side="left", pady=(8, 0))
+
+    nb = ttk.Notebook(root)
+    conv = ttk.Frame(nb, padding=(0, 10)); nb.add(conv, text="ROM → spool")
+    ldr = ttk.Frame(nb, padding=(0, 10)); nb.add(ldr, text="SpoolLoader")
+
+    # ── tab 1: ROMs ─────────────────────────────────────────────────────────
+    roms = []  # paths
+    ttk.Label(conv, text="ROMs", style="Sec.TLabel").pack(anchor="w")
+    lf = tk.Frame(conv, bg=EDGE, bd=0); lf.pack(fill="both", expand=True, pady=(4, 6))
+    lf.configure(height=120)
+    lb = tk.Listbox(lf, bg=PANEL, fg=FG, selectbackground=ACC, selectforeground="#111111",
+                    highlightthickness=0, bd=0, font=MONO, activestyle="none", selectmode="extended", height=6)
+    lb.pack(side="left", fill="both", expand=True, padx=1, pady=1)
+    sb = ttk.Scrollbar(lf, command=lb.yview); sb.pack(side="right", fill="y"); lb.config(yscrollcommand=sb.set)
+
+    def row(p):
+        c = guess_core(p)
+        sysname = CORE_NAMES.get(c, c) if c else "?? pick a system"
+        return f"{os.path.basename(p):<44.44} {sysname:<20} {os.path.getsize(p)/1048576:6.1f} MB"
+
+    def refresh():
+        lb.delete(0, "end")
+        for p in roms: lb.insert("end", row(p))
+        title_e.state(["!disabled"] if len(roms) == 1 else ["disabled"])
+        go.state(["!disabled"] if roms and not busy[0] else ["disabled"])
+        count.set(f"{len(roms)} ROM{'s' if len(roms) != 1 else ''}" if roms else "no ROMs yet, hit Add")
+
+    def add(paths):
+        for p in paths:
+            p = os.path.abspath(p)
+            if os.path.isfile(p) and p not in roms: roms.append(p)
+        refresh()
+
+    exts = " ".join("*." + e for e in EXT_CORES)
+    btns = ttk.Frame(conv); btns.pack(fill="x")
+    ttk.Button(btns, text="Add ROMs…", command=lambda: add(filedialog.askopenfilenames(
+        title="Pick ROMs", filetypes=[("ROMs", exts), ("Everything", "*")]))).pack(side="left")
+    def remove():
+        for i in reversed(lb.curselection()): roms.pop(i)
+        refresh()
+    ttk.Button(btns, text="Remove", command=remove).pack(side="left", padx=6)
+    ttk.Button(btns, text="Clear", command=lambda: (roms.clear(), refresh())).pack(side="left")
+    count = tk.StringVar(); ttk.Label(btns, textvariable=count, style="Dim.TLabel").pack(side="right")
+
+    opts = ttk.Frame(conv); opts.pack(fill="x", pady=(12, 0))
+    opts.columnconfigure(1, weight=1)
+    ttk.Label(opts, text="Make", style="Sec.TLabel").grid(row=0, column=0, sticky="w", pady=3)
+    mode = tk.StringVar(value="spl")
+    mf = ttk.Frame(opts); mf.grid(row=0, column=1, sticky="w")
+    for v, t in (("spl", ".spl (for SpoolLoader)"), ("html", ".html (plays alone)"), ("svg", ".svg")):
+        ttk.Radiobutton(mf, text=t, value=v, variable=mode).pack(side="left", padx=(0, 12))
+
+    ttk.Label(opts, text="System", style="Sec.TLabel").grid(row=1, column=0, sticky="w", pady=3)
+    choices = ["Auto"] + [f"{n} ({c})" for c, n in CORE_NAMES.items()]
+    sysv = tk.StringVar(value="Auto")
+    ttk.Combobox(opts, textvariable=sysv, values=choices, state="readonly", width=34,
+                 font=MONO).grid(row=1, column=1, sticky="w")
+
+    ttk.Label(opts, text="Title", style="Sec.TLabel").grid(row=2, column=0, sticky="w", pady=3)
+    titlev = tk.StringVar()
+    title_e = ttk.Entry(opts, textvariable=titlev, font=MONO); title_e.grid(row=2, column=1, sticky="we")
+
+    ttk.Label(opts, text="Save to", style="Sec.TLabel").grid(row=3, column=0, sticky="w", pady=3, padx=(0, 12))
+    outv = tk.StringVar(value="")
+    of = ttk.Frame(opts); of.grid(row=3, column=1, sticky="we"); of.columnconfigure(0, weight=1)
+    out_e = ttk.Entry(of, textvariable=outv, font=MONO); out_e.grid(row=0, column=0, sticky="we")
+    ttk.Button(of, text="Folder…", command=lambda: outv.set(filedialog.askdirectory() or outv.get())).grid(row=0, column=1, padx=(6, 0))
+    ttk.Label(opts, text="empty = next to each ROM", style="Dim.TLabel").grid(row=4, column=1, sticky="w")
+
+    ttk.Label(opts, text="SVG size", style="Sec.TLabel").grid(row=5, column=0, sticky="w", pady=3)
+    sizev = tk.StringVar()
+    ttk.Entry(opts, textvariable=sizev, width=12, font=MONO).grid(row=5, column=1, sticky="w")
+
+    gof = ttk.Frame(conv); gof.pack(fill="x", pady=(12, 0))
+    go = ttk.Button(gof, text="Convert", style="Go.TButton"); go.pack(side="left")
+    prog = ttk.Progressbar(gof, mode="determinate"); prog.pack(side="left", fill="x", expand=True, padx=(10, 0))
+
+    # ── tab 2: build SpoolLoader ────────────────────────────────────────────
+    ttk.Label(ldr, text="Systems to build in (they work offline)", style="Sec.TLabel").pack(anchor="w")
+    cg = ttk.Frame(ldr); cg.pack(fill="x", pady=6)
+    corev = {}
+    for i, s in enumerate(SYSTEM_CORE):
+        corev[s] = tk.BooleanVar(value=True)
+        ttk.Checkbutton(cg, text=CORE_NAMES.get(s, s), variable=corev[s]).grid(row=i // 3, column=i % 3, sticky="w", padx=(0, 18), pady=1)
+    lb2 = ttk.Frame(ldr); lb2.pack(fill="x", pady=(4, 0))
+    ttk.Button(lb2, text="All", command=lambda: [v.set(True) for v in corev.values()]).pack(side="left")
+    ttk.Button(lb2, text="None", command=lambda: [v.set(False) for v in corev.values()]).pack(side="left", padx=6)
+    ttk.Label(ldr, text="Each system adds about 1 MB. Unticked ones still work, their core just comes from the internet.",
+              style="Dim.TLabel", wraplength=680).pack(anchor="w", pady=(10, 0))
+    lgo_f = ttk.Frame(ldr); lgo_f.pack(fill="x", pady=(12, 0))
+    lgo = ttk.Button(lgo_f, text="Build SpoolLoader.html…", style="Go.TButton"); lgo.pack(side="left")
+
+    # ── log ────────────────────────────────────────────────────────────────
+    logf = tk.Frame(root, bg=EDGE); logf.pack(side="bottom", fill="x", padx=14, pady=(4, 14))
+    log = tk.Text(logf, height=7, bg="#0b0b0b", fg=FG, bd=0, highlightthickness=0, font=MONO,
+                  state="disabled", wrap="word", padx=8, pady=6)
+    log.pack(fill="x", padx=1, pady=1)
+    ttk.Label(root, text="Log", style="Sec.TLabel").pack(side="bottom", anchor="w", padx=14, pady=(8, 0))
+    log.tag_configure("ok", foreground="#6fdc8c"); log.tag_configure("bad", foreground="#ff5555")
+
+    q = queue.Queue(); busy = [False]
+    def say(text, tag=None): q.put(("log", text, tag))
+    def pump():
+        try:
+            while True:
+                kind, *rest = q.get_nowait()
+                if kind == "log":
+                    log.config(state="normal"); log.insert("end", rest[0] + "\n", rest[1] or ()); log.see("end"); log.config(state="disabled")
+                elif kind == "prog":
+                    prog.config(value=rest[0], maximum=rest[1])
+                elif kind == "done":
+                    busy[0] = False; lgo.state(["!disabled"]); refresh()
+        except queue.Empty:
+            pass
+        root.after(80, pump)
+
+    def run_bg(fn):
+        busy[0] = True; go.state(["disabled"]); lgo.state(["disabled"])
+        def wrap():
+            try: fn()
+            except SystemExit as e: say(str(e).lstrip("✗ ") or "stopped", "bad")
+            except Exception as e: say(f"error: {e}", "bad"); traceback.print_exc()
+            finally: q.put(("done",))
+        threading.Thread(target=wrap, daemon=True).start()
+
+    def convert():
+        items = list(roms); m = mode.get(); force = None if sysv.get() == "Auto" else sysv.get().rsplit("(", 1)[1].rstrip(")")
+        title = titlev.get().strip() if len(items) == 1 else None
+        outdir = outv.get().strip()
+        if m == "svg" and sizev.get().strip():
+            try: parse_size(sizev.get().strip())  # fail early on a bad size
+            except SystemExit as e: say(str(e).lstrip("✗ "), "bad"); return
+        def job():
+            ok = 0
+            for i, p in enumerate(items):
+                q.put(("prog", i, len(items)))
+                name = os.path.splitext(os.path.basename(p))[0] + "." + m
+                out = os.path.join(outdir or os.path.dirname(p), name)
+                say(f"→ {os.path.basename(p)}")
+                try:
+                    if m == "spl":
+                        cmd_pack(argparse.Namespace(rom=p, output=out, core=force, title=title))
+                    else:
+                        cmd_html(argparse.Namespace(rom=p, output=out, core=force, title=title,
+                                                    svg=(m == "svg"), size=sizev.get().strip() or None))
+                    say(f"✓ {out} ({os.path.getsize(out)/1048576:.1f} MB)", "ok"); ok += 1
+                except SystemExit as e:
+                    say(f"✗ {os.path.basename(p)}: {str(e).lstrip('✗ ')}", "bad")
+            q.put(("prog", len(items), len(items)))
+            say(f"done: {ok}/{len(items)} converted", "ok" if ok == len(items) else "bad")
+        run_bg(job)
+    go.config(command=convert)
+
+    def build():
+        pick = [s for s, v in corev.items() if v.get()]
+        out = filedialog.asksaveasfilename(title="Save SpoolLoader", initialfile="SpoolLoader.html",
+                                           defaultextension=".html", filetypes=[("HTML", "*.html")])
+        if not out: return
+        def job():
+            say(f"building SpoolLoader with {len(pick)} system(s), first time downloads the cores…")
+            build_loader(pick, out)
+            say(f"✓ {out} ({os.path.getsize(out)/1048576:.1f} MB)", "ok")
+        run_bg(job)
+    lgo.config(command=build)
+
+    nb.pack(fill="both", expand=True, padx=14)
+    add(a.roms)
+    say("add some ROMs, pick what to make, hit Convert")
+    pump()
+    root.mainloop()
+
 def main():
     ap = argparse.ArgumentParser(prog="spool", description="spool: ROM → .spl for SpoolLoader 🧵")
     ap.add_argument("--list", action="store_true", help="list supported systems")
@@ -313,6 +547,8 @@ def main():
     wr = sub.add_parser("wrap", help="wrap any existing .html into an .svg, no ROM needed")
     wr.add_argument("page"); wr.add_argument("-o", "--output"); wr.add_argument("--title")
     wr.add_argument("--size", help="fixed SVG size, like 640x480")
+    g = sub.add_parser("gui", help="open the converter app")
+    g.add_argument("roms", nargs="*")
     l = sub.add_parser("loader", help="build SpoolLoader.html with the emulator built in")
     l.add_argument("-o", "--output", default="SpoolLoader.html")
     l.add_argument("--cores", default="all", help="all, or a list like snes,gba,n64")
@@ -330,7 +566,7 @@ def main():
             exts = ", ".join("." + e for e, cc in EXT_CORES.items() if cc == c)
             print(f"  {c:<10} {n:<24} {exts}")
         return
-    {"pack": cmd_pack, "info": cmd_info, "unpack": cmd_unpack, "loader": cmd_loader, "html": cmd_html, "wrap": cmd_wrap}.get(a.cmd, lambda _: ap.print_help())(a)
+    {"pack": cmd_pack, "info": cmd_info, "unpack": cmd_unpack, "loader": cmd_loader, "html": cmd_html, "wrap": cmd_wrap, "gui": cmd_gui}.get(a.cmd, lambda _: ap.print_help())(a)
 
 if __name__ == "__main__":
     main()
