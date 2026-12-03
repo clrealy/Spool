@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""
+spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
+
+  spool pack game.sfc            -> game.spl
+  spool pack game.gba -o x.spl --title "My Game"
+  spool pack weird.bin --core segaMD
+  spool info game.spl            # what's inside
+  spool unpack game.spl          # get the original ROM back (sha1 checked)
+  spool html game.sfc            # one .html that plays offline (the old romcom)
+  spool html game.gba --svg      # same thing as an .svg (or just -o game.svg)
+  spool wrap page.html           # wrap any HTML page in an .svg
+  spool loader                   # build SpoolLoader.html (emulator built in)
+  spool --list                   # supported systems
+
+.spl format (v1):
+  6 bytes   magic  b"SPOOL\\x01"
+  4 bytes   header length, little-endian uint32
+  N bytes   header, UTF-8 JSON: {"v","name","core","file","size","sha1","z"}
+  rest      the ROM, zlib-compressed ("z": "deflate") or raw ("z": "none")
+"""
+import argparse, hashlib, json, os, struct, sys, zlib
+
+MAGIC = b"SPOOL\x01"
+VERSION = 1
+
+EXT_CORES = {
+    "nes": "nes", "fds": "nes", "unf": "nes",
+    "sfc": "snes", "smc": "snes",
+    "gb": "gb", "gbc": "gb", "gba": "gba",   # EmulatorJS runs GBC on the "gb" system
+    "n64": "n64", "z64": "n64", "v64": "n64",
+    "nds": "nds",
+    "md": "segaMD", "gen": "segaMD", "smd": "segaMD",
+    "sms": "segaMS", "gg": "segaGG", "32x": "sega32x",
+    "pce": "pce", "a26": "atari2600", "a78": "atari7800",
+    "lnx": "lynx", "ws": "ws", "wsc": "ws", "ngp": "ngp", "ngc": "ngp",
+    "vb": "vb", "col": "coleco",
+}
+CORE_NAMES = {
+    "nes": "NES", "snes": "SNES", "gb": "Game Boy / Color",
+    "gba": "Game Boy Advance", "n64": "Nintendo 64", "nds": "Nintendo DS",
+    "segaMD": "Genesis / Mega Drive", "segaMS": "Master System", "segaGG": "Game Gear",
+    "sega32x": "32X", "pce": "PC Engine / TurboGrafx", "atari2600": "Atari 2600",
+    "atari7800": "Atari 7800", "lynx": "Atari Lynx", "ws": "WonderSwan",
+    "ngp": "Neo Geo Pocket", "vb": "Virtual Boy", "coleco": "ColecoVision",
+}
+DISC = {"iso", "bin", "cue", "chd", "cso", "rvz", "wbfs", "xci", "nsp", "gcm"}
+
+def die(msg):
+    sys.exit(f"✗ {msg}")
+
+def sniff(data: bytes):
+    if data[:4] == b"NES\x1a": return "nes"
+    if data[:4] in (b"\x80\x37\x12\x40", b"\x37\x80\x40\x12", b"\x40\x12\x37\x80"): return "n64"
+    if data[0x100:0x10C] in (b"SEGA GENESIS", b"SEGA MEGA DR"): return "segaMD"
+    if data[0x04:0x08] == b"\x24\xff\xae\x51": return "gba"
+    if data[0x104:0x108] == b"\xce\xed\x66\x66":
+        return "gb"  # GB and GBC both
+
+    return None
+
+def read_spl(path):
+    with open(path, "rb") as f:
+        blob = f.read()
+    if blob[:6] != MAGIC:
+        die(f"{path} isn't a .spl file (or it's from a newer spool)")
+    (hlen,) = struct.unpack("<I", blob[6:10])
+    head = json.loads(blob[10:10 + hlen].decode("utf-8"))
+    body = blob[10 + hlen:]
+    rom = zlib.decompress(body) if head.get("z") == "deflate" else body
+    if hashlib.sha1(rom).hexdigest() != head.get("sha1"):
+        die(f"{path} is corrupted (sha1 doesn't match)")
+    return head, rom, len(blob)
+
+def make_spl(rom_path, core=None, title=None):
+    """ROM file -> (.spl bytes, header). Shared by pack and html."""
+    if not os.path.isfile(rom_path): die(f"not found: {rom_path}")
+    ext = os.path.splitext(rom_path)[1].lstrip(".").lower()
+    if ext in ("zip", "7z", "rar"): die("unzip it first, I need the raw ROM file")
+    if ext == "spl": die("that's already a .spl 💀")
+    if ext in DISC and not core:
+        die("disc / modern console images aren't supported, cartridge systems only (see --list)")
+    with open(rom_path, "rb") as f:
+        rom = f.read()
+    core = core or EXT_CORES.get(ext) or sniff(rom)
+    if core == "gbc": core = "gb"
+    if not core: die(f"can't tell what system .{ext} is. Use --core (see --list)")
+    if core not in CORE_NAMES: print(f"! '{core}' isn't in my list, packing it anyway")
+    body = zlib.compress(rom, 9)
+    z = "deflate"
+    if len(body) >= len(rom):  # already compressed ROM, don't bother
+        body, z = rom, "none"
+    head = {
+        "v": VERSION,
+        "name": title or os.path.splitext(os.path.basename(rom_path))[0].replace("_", " ").strip(),
+        "core": core,
+        "file": os.path.basename(rom_path),
+        "size": len(rom),
+        "sha1": hashlib.sha1(rom).hexdigest(),
+        "z": z,
+    }
+    hb = json.dumps(head, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return MAGIC + struct.pack("<I", len(hb)) + hb + body, head
+
+def cmd_pack(a):
+    blob, head = make_spl(a.rom, a.core, a.title)
+    out = a.output or os.path.splitext(a.rom)[0] + ".spl"
+    with open(out, "wb") as f:
+        f.write(blob)
+    print(f"✓ {CORE_NAMES.get(head['core'], head['core'])} → {out} "
+          f"({head['size']/1048576:.1f} MB → {len(blob)/1048576:.1f} MB, {100*len(blob)/head['size']:.0f}%)")
+
+def cmd_info(a):
+    head, rom, total = read_spl(a.spl)
+    print(f"  name   {head['name']}")
+    print(f"  system {CORE_NAMES.get(head['core'], head['core'])} ({head['core']})")
+    print(f"  file   {head['file']}")
+    print(f"  size   {head['size']/1048576:.1f} MB ROM, {total/1048576:.1f} MB .spl ({head['z']})")
+    print(f"  sha1   {head['sha1']} ✓")
+
+def cmd_unpack(a):
+    head, rom, _ = read_spl(a.spl)
+    out = a.output or os.path.join(os.path.dirname(a.spl) or ".", head["file"])
+    if os.path.exists(out) and not a.force: die(f"{out} already exists (use -f)")
+    with open(out, "wb") as f:
+        f.write(rom)
+    print(f"✓ {out} (sha1 ok)")
+
+# ── spool loader: build SpoolLoader.html with the emulator baked in ─────────
+EJS_VERSION = "4.2.3"
+NPM = "https://registry.npmjs.org"
+SYSTEM_CORE = {  # system -> the core EmulatorJS picks first for it
+    "nes": "fceumm", "snes": "snes9x", "gb": "gambatte", "gba": "mgba",
+    "n64": "mupen64plus_next", "nds": "melonds", "segaMD": "genesis_plus_gx",
+    "segaGG": "genesis_plus_gx", "segaMS": "smsplus", "sega32x": "picodrive",
+    "pce": "mednafen_pce", "atari2600": "stella2014", "atari7800": "prosystem",
+    "lynx": "handy", "ws": "mednafen_wswan", "ngp": "mednafen_ngp",
+    "vb": "beetle_vb", "coleco": "gearcoleco",
+}
+SHARED = {  # name EmulatorJS asks for -> (path inside the emulatorjs package, mime)
+    "emulator.js": ("data/src/emulator.js", "text/javascript"),
+    "nipplejs.js": ("data/src/nipplejs.js", "text/javascript"),
+    "shaders.js": ("data/src/shaders.js", "text/javascript"),
+    "storage.js": ("data/src/storage.js", "text/javascript"),
+    "gamepad.js": ("data/src/gamepad.js", "text/javascript"),
+    "GameManager.js": ("data/src/GameManager.js", "text/javascript"),
+    "socket.io.min.js": ("data/src/socket.io.min.js", "text/javascript"),
+    "compression.js": ("data/src/compression.js", "text/javascript"),
+    "emulator.css": ("data/emulator.css", "text/css"),
+    "extract7z.js": ("data/compression/extract7z.js", "text/javascript"),
+    "extractzip.js": ("data/compression/extractzip.js", "text/javascript"),
+}
+
+def npm_pkg(name):
+    """download + cache an npm tarball, return {path_in_package: bytes}"""
+    import io, tarfile, urllib.request
+    cache = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "spool")
+    os.makedirs(cache, exist_ok=True)
+    short = name.split("/")[-1]
+    tgz = os.path.join(cache, f"{short}-{EJS_VERSION}.tgz")
+    if not os.path.exists(tgz):
+        url = f"{NPM}/{name}/-/{short}-{EJS_VERSION}.tgz"
+        print(f"  ↓ {name}@{EJS_VERSION}")
+        with urllib.request.urlopen(url, timeout=120) as r:
+            data = r.read()
+        with open(tgz + ".part", "wb") as f:
+            f.write(data)
+        os.replace(tgz + ".part", tgz)
+    out = {}
+    with tarfile.open(tgz, "r:gz") as t:
+        for m in t.getmembers():
+            if m.isfile() and m.name.startswith("package/"):
+                out[m.name[len("package/"):]] = t.extractfile(m).read()
+    return out
+
+def find_template():
+    here = os.path.dirname(os.path.realpath(__file__))
+    for p in (os.path.join(here, "loader-template.html"),
+              os.path.join(here, "..", "share", "spool", "loader-template.html")):
+        if os.path.isfile(p):
+            return p
+    die("can't find loader-template.html (it ships next to spool)")
+
+def cmd_loader(a):
+    want = list(SYSTEM_CORE) if a.cores == "all" else [c.strip() for c in a.cores.split(",") if c.strip()]
+    build_loader(want, a.output)
+
+# ── SVG output (from romcom) ────────────────────────────────────────────────
+def to_svg(page, title, w=None, h=None):
+    """Wrap a full HTML page in an SVG.
+
+    The page goes into an <iframe srcdoc> inside a <foreignObject>, so it runs
+    as a normal HTML document (EmulatorJS needs document.body, which an SVG
+    document doesn't have). Only works when the .svg is opened directly in a
+    browser tab. As an <img> or a sanitized upload, scripts never run.
+    """
+    import html
+    size = (f'width="{w}" height="{h}" viewBox="0 0 {w} {h}"' if w and h
+            else 'width="100%" height="100%"')
+    fw, fh = (w, h) if w and h else ("100%", "100%")
+    t = html.escape(title)
+    # & < > " ' -> entities. Newlines/tabs too: XML turns raw ones inside an
+    # attribute into spaces, which would let a // comment eat the rest of a script.
+    doc = (html.escape(page, quote=True)
+           .replace("\r", "&#13;").replace("\n", "&#10;").replace("\t", "&#9;"))
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" {size} style="background:#000">
+<title>{t}</title>
+<foreignObject x="0" y="0" width="{fw}" height="{fh}">
+<iframe xmlns="http://www.w3.org/1999/xhtml" title="{t}" allow="fullscreen *; gamepad *; autoplay *" style="border:0;width:100%;height:100%;display:block" srcdoc="{doc}"></iframe>
+</foreignObject>
+</svg>
+"""
+
+def wants_svg(a):
+    return a.svg or (a.output or "").lower().endswith(".svg")
+
+def parse_size(s):
+    try:
+        w, h = s.lower().split("x")
+        return int(w), int(h)
+    except ValueError:
+        sys.exit(f"✗ --size wants WIDTHxHEIGHT, like 640x480 (got {s})")
+
+def cmd_wrap(a):
+    if not os.path.isfile(a.page): die(f"not found: {a.page}")
+    w, h = parse_size(a.size) if a.size else (None, None)
+    with open(a.page, encoding="utf-8") as f:
+        page = f.read()
+    title = a.title or os.path.splitext(os.path.basename(a.page))[0].replace("_", " ")
+    out = a.output or os.path.splitext(a.page)[0] + ".svg"
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(to_svg(page, title, w, h))
+    print(f"✓ {a.page} → {out} ({os.path.getsize(out)/1048576:.1f} MB)")
+
+def cmd_html(a):
+    """the old romcom: one ROM -> one .html that plays offline, emulator included"""
+    blob, head = make_spl(a.rom, a.core, a.title)
+    svg = wants_svg(a)
+    w, h = parse_size(a.size) if a.size else (None, None)
+    out = a.output or os.path.splitext(a.rom)[0] + (".svg" if svg else ".html")
+    cores = [head["core"]] if head["core"] in SYSTEM_CORE else []
+    if not cores: print(f"! no built-in core for '{head['core']}', the page will get it online")
+    page = build_loader(cores, None, game=blob, quiet=True)
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(to_svg(page, head["name"], w, h) if svg else page)
+    print(f"✓ {CORE_NAMES.get(head['core'], head['core'])} → {out} "
+          f"({os.path.getsize(out)/1048576:.1f} MB, plays offline)")
+
+def build_loader(want, output, game=None, quiet=False):
+    import base64
+    want = ["gb" if c == "gbc" else c for c in want]
+    bad = [c for c in want if c not in SYSTEM_CORE]
+    if bad: die(f"unknown system(s): {', '.join(bad)} (see spool --list)")
+    with open(find_template(), encoding="utf-8") as f:
+        html_t = f.read()
+
+    if not quiet: print(f"🧵 building SpoolLoader with EmulatorJS {EJS_VERSION}")
+    ejs = npm_pkg("@emulatorjs/emulatorjs")
+    files = {"loader.js": (ejs["data/loader.js"], "text/javascript")}
+    for n, (p, mime) in SHARED.items():
+        files[n] = (ejs[p], mime)
+    manifest = {"ejs": EJS_VERSION, "shared": list(SHARED), "cores": {}}
+
+    done = {}
+    for sysname in dict.fromkeys(want):
+        core = SYSTEM_CORE[sysname]
+        if core not in done:
+            pkg = npm_pkg(f"@emulatorjs/core-{core}")
+            rep_raw = pkg.get(f"reports/{core}.json", b"{}")
+            # EmulatorJS reads an embedded (data:) report as raw bytes, so it never sees
+            # defaultWebGL2 and always asks for the -legacy (WebGL1) build. Embed that one.
+            # (if someone flips WebGL2 on in the settings, that core comes from the CDN)
+            dname = f"{core}-legacy-wasm.data"
+            if dname not in pkg: die(f"{dname} missing from the {core} package")
+            files[dname] = (pkg[dname], "application/octet-stream")
+            files[f"{core}.json"] = (rep_raw, "application/json")
+            done[core] = [dname, f"{core}.json"]
+        manifest["cores"][sysname] = done[core]
+
+    if game is not None:
+        files["game.spl"] = (game, "application/octet-stream")
+        manifest["game"] = True
+    tags = "\n".join(
+        f'<script type="application/x-spool-file" data-name="{n}" data-mime="{m}">'
+        f'{base64.b64encode(b).decode()}</script>'
+        for n, (b, m) in files.items())
+    out_html = (html_t.replace("/*SPOOL_MANIFEST*/null", json.dumps(manifest, separators=(",", ":")))
+                       .replace("<!--SPOOL_FILES-->", tags))
+    if output is None:
+        return out_html
+    with open(output, "w", encoding="utf-8") as f:
+        f.write(out_html)
+    if quiet: return
+    names = ", ".join(CORE_NAMES.get(s, s) for s in manifest["cores"])
+    print(f"✓ {output} ({os.path.getsize(output)/1048576:.1f} MB) works offline for: {names}")
+
+def main():
+    ap = argparse.ArgumentParser(prog="spool", description="spool: ROM → .spl for SpoolLoader 🧵")
+    ap.add_argument("--list", action="store_true", help="list supported systems")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("pack", help="ROM → .spl")
+    p.add_argument("rom"); p.add_argument("-o", "--output")
+    p.add_argument("--core", help="force a system (see --list)"); p.add_argument("--title")
+    i = sub.add_parser("info", help="show what's in a .spl"); i.add_argument("spl")
+    u = sub.add_parser("unpack", help=".spl → ROM")
+    u.add_argument("spl"); u.add_argument("-o", "--output"); u.add_argument("-f", "--force", action="store_true")
+    h = sub.add_parser("html", help="ROM → one playable offline .html (what romcom used to do)")
+    h.add_argument("rom"); h.add_argument("-o", "--output")
+    h.add_argument("--core", help="force a system (see --list)"); h.add_argument("--title")
+    h.add_argument("--svg", action="store_true", help="make an .svg instead of an .html (or just -o game.svg)")
+    h.add_argument("--size", help="fixed SVG size, like 640x480 (default: fills the window)")
+    wr = sub.add_parser("wrap", help="wrap any existing .html into an .svg, no ROM needed")
+    wr.add_argument("page"); wr.add_argument("-o", "--output"); wr.add_argument("--title")
+    wr.add_argument("--size", help="fixed SVG size, like 640x480")
+    l = sub.add_parser("loader", help="build SpoolLoader.html with the emulator built in")
+    l.add_argument("-o", "--output", default="SpoolLoader.html")
+    l.add_argument("--cores", default="all", help="all, or a list like snes,gba,n64")
+    argv = sys.argv[1:]
+    # romcom lives on inside spool: `romcom game.sfc` == `spool html game.sfc`
+    if os.path.basename(sys.argv[0]) == "romcom" and argv and argv[0] not in ("-h", "--help", "--list"):
+        if "--wrap" in argv:   # romcom --wrap page.html == spool wrap page.html
+            i = argv.index("--wrap"); argv = ["wrap"] + argv[:i] + argv[i + 1:]
+        else:
+            argv = ["html"] + argv
+    a = ap.parse_args(argv)
+
+    if a.list:
+        for c, n in CORE_NAMES.items():
+            exts = ", ".join("." + e for e, cc in EXT_CORES.items() if cc == c)
+            print(f"  {c:<10} {n:<24} {exts}")
+        return
+    {"pack": cmd_pack, "info": cmd_info, "unpack": cmd_unpack, "loader": cmd_loader, "html": cmd_html, "wrap": cmd_wrap}.get(a.cmd, lambda _: ap.print_help())(a)
+
+if __name__ == "__main__":
+    main()

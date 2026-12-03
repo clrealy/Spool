@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SpoolLoader</title>
+<style>
+  :root{--bg:#111;--panel:#1a1a1a;--edge:#2c2c2c;--fg:#e8e8e8;--dim:#8a8a8a;--acc:#ff5c8a;--bad:#ff5555;--mono:ui-monospace,"JetBrains Mono",Menlo,Consolas,monospace}
+  *{box-sizing:border-box}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif}
+  #app{max-width:900px;margin:0 auto;padding:24px 16px}
+  header{display:flex;align-items:baseline;gap:12px;margin-bottom:18px}
+  h1{margin:0;font:700 26px var(--mono);letter-spacing:-.5px}
+  h1 b{color:var(--acc)}
+  header span{color:var(--dim);font-family:var(--mono);font-size:12px}
+  #drop{border:2px dashed var(--edge);border-radius:6px;padding:34px 16px;text-align:center;cursor:pointer;transition:border-color .1s}
+  #drop.over,#drop:hover{border-color:var(--acc)}
+  #drop strong{display:block;font-size:16px;margin-bottom:4px}
+  #drop small{color:var(--dim)}
+  #msg{min-height:20px;margin:10px 0;font-family:var(--mono);font-size:12px;color:var(--dim)}
+  #msg.bad{color:var(--bad)}
+  h2{font:600 14px var(--mono);color:var(--dim);margin:18px 0 8px}
+  #lib{display:flex;flex-direction:column;border:1px solid var(--edge);border-radius:4px}
+  #lib:empty::before{content:"no spools yet. Drop a .spl up there 🧵";display:block;padding:14px;color:var(--dim)}
+  .row{display:flex;align-items:center;gap:10px;padding:8px 10px;border-top:1px solid var(--edge)}
+  .row:first-child{border-top:0}
+  .row:hover{background:var(--panel)}
+  .row .n{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .row .s{font:12px var(--mono);color:var(--dim)}
+  button{font:12px var(--mono);background:var(--panel);color:var(--fg);border:1px solid var(--edge);border-radius:3px;padding:5px 10px;cursor:pointer}
+  button:hover{border-color:var(--acc)}
+  button.play{background:var(--acc);border-color:var(--acc);color:#111;font-weight:700}
+  #game{position:fixed;inset:0;display:none;background:#000}
+  #ejs{width:100%;height:100%}
+  body.playing #app{display:none}
+  body.playing #game{display:block}
+  #back{position:fixed;top:8px;left:8px;z-index:99;display:none;opacity:.35}
+  body.playing #back{display:block}
+  #back:hover{opacity:1}
+  footer{margin-top:22px;color:var(--dim);font-size:12px;line-height:1.5}
+</style>
+</head>
+<body>
+<div id="app">
+  <header><h1>Spool<b>Loader</b></h1><span>.spl player</span></header>
+  <div id="drop" tabindex="0">
+    <strong>Drop a .spl here</strong>
+    <small>or tap to pick one · make them with <code>spool pack game.sfc</code></small>
+    <input id="pick" type="file" accept=".spl" multiple hidden>
+  </div>
+  <div id="msg"></div>
+  <h2>Your spools</h2>
+  <div id="lib"></div>
+  <footer>Spools stay in this browser (IndexedDB). Nothing gets uploaded. <span id="embinfo">The emulator core loads from cdn.emulatorjs.org the first time you play each system.</span></footer>
+</div>
+<button id="back" title="back to library">← library</button>
+<div id="game"><div id="ejs"></div></div>
+
+<script>
+"use strict";
+const CDN = "https://cdn.emulatorjs.org/stable/data/";
+// ── embedded emulator ───────────────────────────────────────────────────────
+// spool loader packs EmulatorJS + cores into <script type="application/x-spool-file"> tags.
+// they become data: URLs (not blob:, EmulatorJS revokes blobs after one fetch) fed through EJS_paths.
+const MANIFEST = /*SPOOL_MANIFEST*/null;
+let EMB = null; // filled on first use: the file tags sit after this script
+function dataUrl(n) {
+  if (!EMB) { EMB = {}; for (const el of document.querySelectorAll('script[type="application/x-spool-file"]')) EMB[el.dataset.name] = el; }
+  if (!EMB[n]) throw new Error("this SpoolLoader is missing " + n + ", rebuild it with spool loader");
+  return "data:" + EMB[n].dataset.mime + ";base64," + EMB[n].textContent.trim();
+}
+const embedded = core => !!(MANIFEST && MANIFEST.cores[core]);
+const SYS = {nes:"NES",snes:"SNES",gb:"Game Boy",gbc:"Game Boy Color",gba:"GBA",n64:"N64",nds:"DS",
+  segaMD:"Genesis",segaMS:"Master System",segaGG:"Game Gear",sega32x:"32X",pce:"PC Engine",
+  atari2600:"Atari 2600",atari7800:"Atari 7800",lynx:"Lynx",ws:"WonderSwan",ngp:"Neo Geo Pocket",vb:"Virtual Boy",coleco:"ColecoVision"};
+const $ = s => document.querySelector(s);
+const msg = (t, bad) => { const m = $("#msg"); m.textContent = t; m.className = bad ? "bad" : ""; };
+const mb = n => (n / 1048576).toFixed(1) + " MB";
+
+// ── .spl parsing ────────────────────────────────────────────────────────────
+const MAGIC = [0x53,0x50,0x4f,0x4f,0x4c,0x01]; // "SPOOL\x01"
+async function parseSpl(buf) {
+  const u8 = new Uint8Array(buf);
+  if (u8.length < 10 || MAGIC.some((b, i) => u8[i] !== b)) throw new Error("not a .spl file (or it's from a newer spool)");
+  const hlen = new DataView(buf).getUint32(6, true);
+  const head = JSON.parse(new TextDecoder().decode(u8.subarray(10, 10 + hlen)));
+  if (head.v > 1) throw new Error("this .spl is from a newer spool, update SpoolLoader");
+  return {head, body: u8.subarray(10 + hlen)};
+}
+async function inflate(body, z) {
+  if (z === "none") return body;
+  if (z !== "deflate") throw new Error("unknown compression: " + z);
+  if (!("DecompressionStream" in window)) throw new Error("this browser is too old to open spools");
+  const stream = new Blob([body]).stream().pipeThrough(new DecompressionStream("deflate"));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function sha1(bytes) {
+  if (!crypto.subtle) return null; // some file:// setups have no subtle crypto, skip the check
+  const d = await crypto.subtle.digest("SHA-1", bytes);
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ── library (IndexedDB) ─────────────────────────────────────────────────────
+let dbp;
+function db() {
+  return dbp ||= new Promise((ok, no) => {
+    const r = indexedDB.open("spoolloader", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("spools", {keyPath: "sha1"});
+    r.onsuccess = () => ok(r.result);
+    r.onerror = () => no(r.error);
+  });
+}
+async function tx(mode, fn) {
+  const d = await db();
+  return new Promise((ok, no) => {
+    const t = d.transaction("spools", mode), s = t.objectStore("spools");
+    const r = fn(s);
+    t.oncomplete = () => ok(r && r.result);
+    t.onerror = () => no(t.error);
+  });
+}
+const libAll = () => tx("readonly", s => s.getAll());
+const libGet = k => tx("readonly", s => s.get(k));
+const libPut = v => tx("readwrite", s => s.put(v));
+const libDel = k => tx("readwrite", s => s.delete(k));
+
+async function addFile(file) {
+  const {head, body} = await parseSpl(await file.arrayBuffer());
+  await libPut({sha1: head.sha1, head, spl: file, added: Date.now(), played: 0});
+  return head;
+}
+
+async function render() {
+  let items = [];
+  try { items = await libAll(); } catch (e) { msg("can't open browser storage: " + e.message, true); }
+  items.sort((a, b) => (b.played || b.added) - (a.played || a.added));
+  const lib = $("#lib"); lib.textContent = "";
+  for (const it of items) {
+    const row = document.createElement("div"); row.className = "row";
+    const n = document.createElement("div"); n.className = "n"; n.textContent = it.head.name;
+    const s = document.createElement("div"); s.className = "s";
+    s.textContent = (SYS[it.head.core] || it.head.core) + " · " + mb(it.head.size);
+    const play = document.createElement("button"); play.className = "play"; play.textContent = "▶ play";
+    play.onclick = () => launch(it.sha1);
+    const del = document.createElement("button"); del.textContent = "×"; del.title = "remove";
+    del.onclick = async () => { if (confirm(`Remove "${it.head.name}" from the library?`)) { await libDel(it.sha1); render(); } };
+    row.append(n, s, play, del); lib.append(row);
+  }
+}
+
+// ── playing ─────────────────────────────────────────────────────────────────
+// EmulatorJS can only boot once per page, so switching games = reload with #play=<sha1>
+let booted = false;
+function launch(key) {
+  if (booted) { location.hash = "play=" + key; location.reload(); return; }
+  play(key);
+}
+async function play(key) {
+  msg("unspooling…");
+  try {
+    let buf;
+    if (key === GAME) {
+      // spool html: the game itself is inside this file
+      const b64 = dataUrl("game.spl").split(",")[1];
+      buf = Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
+    } else {
+      const it = await libGet(key);
+      if (!it) throw new Error("that spool isn't in the library anymore");
+      buf = await it.spl.arrayBuffer();
+      it.played = Date.now(); libPut(it).catch(() => {});
+      history.replaceState(null, "", "#play=" + key);
+    }
+    const {head, body} = await parseSpl(buf);
+    const rom = await inflate(body, head.z);
+    const h = await sha1(rom);
+    if (h && h !== head.sha1) throw new Error("this .spl is corrupted (sha1 mismatch)");
+    booted = true;
+    document.title = key === GAME ? head.name : head.name + " · SpoolLoader";
+    document.body.classList.add("playing");
+    msg("");
+    const core = head.core === "gbc" ? "gb" : head.core; // old spools: EmulatorJS calls GBC "gb"
+    const cfg = {
+      EJS_player: "#ejs",
+      EJS_core: core,
+      EJS_gameName: head.name,
+      EJS_gameUrl: new File([rom], head.file),
+      EJS_pathtodata: CDN,
+      EJS_startOnLoaded: true,
+      EJS_color: "#ff5c8a",
+      EJS_language: "en-US",
+      EJS_disableAutoLang: false,
+    };
+    let loaderSrc = CDN + "loader.js";
+    if (MANIFEST) {
+      // everything from inside this file; anything missing falls back to the CDN
+      const paths = {};
+      for (const n of MANIFEST.shared) paths[n] = dataUrl(n);
+      for (const n of (MANIFEST.cores[core] || [])) paths[n] = dataUrl(n);
+      Object.assign(cfg, {EJS_paths: paths, EJS_DEBUG_XX: true, EJS_pathtodata: embedded(core) ? "./spool-embedded/" : CDN});
+      loaderSrc = dataUrl("loader.js");
+      if (!embedded(core)) msg(`${SYS[core] || core} isn't embedded in this loader, getting its core online`);
+    }
+    Object.assign(window, cfg);
+    const s = document.createElement("script");
+    s.src = loaderSrc;
+    s.onerror = () => { document.body.classList.remove("playing"); msg("couldn't load the emulator. Need internet the first time", true); };
+    document.body.append(s);
+  } catch (e) { msg(e.message, true); }
+}
+
+// ── UI wiring ───────────────────────────────────────────────────────────────
+async function takeFiles(files) {
+  let last = null;
+  for (const f of files) {
+    try { last = await addFile(f); msg(`✓ added ${last.name}`); }
+    catch (e) { msg(`${f.name}: ${e.message}`, true); }
+  }
+  await render();
+  if (files.length === 1 && last) launch(last.sha1); // one file dropped = play it right away
+}
+const drop = $("#drop"), pick = $("#pick");
+drop.onclick = () => pick.click();
+drop.onkeydown = e => { if (e.key === "Enter" || e.key === " ") pick.click(); };
+pick.onchange = () => { takeFiles([...pick.files]); pick.value = ""; };
+for (const ev of ["dragenter", "dragover"]) document.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); });
+for (const ev of ["dragleave", "drop"]) document.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); });
+document.addEventListener("drop", e => { if (!booted) takeFiles([...e.dataTransfer.files]); });
+$("#back").onclick = () => { history.replaceState(null, "", location.pathname); location.reload(); };
+
+if (MANIFEST) {
+  const names = Object.keys(MANIFEST.cores).map(c => SYS[c] || c).join(", ");
+  $("#embinfo").textContent = `Emulator built in (EmulatorJS ${MANIFEST.ejs}): ${names} work offline. Other systems get their core online.`;
+}
+const GAME = MANIFEST && MANIFEST.game ? "embedded-game" : null;
+function boot() {
+  if (GAME) { // single-game page: no library, no back button, just play
+    $("#back").remove();
+    play(GAME);
+    return;
+  }
+  render();
+  const m = location.hash.match(/^#play=([0-9a-f]{40})$/);
+  if (m) play(m[1]);
+}
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot); else boot();
+</script>
+<!--SPOOL_FILES-->
+</body>
+</html>

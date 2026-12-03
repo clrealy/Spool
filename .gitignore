@@ -31,3 +31,4 @@
 *.zip
 *.7z
 __pycache__/
+!loader-template.html
