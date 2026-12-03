@@ -27,6 +27,21 @@ romcom game.z64 --title "OoT"    # set the page title
 romcom --list                    # list supported systems
 ```
 
+## SVG output
+
+romcom can also spit out an `.svg` with the game inside.
+
+```
+romcom game.gba --svg                 # -> game.svg
+romcom game.gba -o game.svg           # same thing, the .svg extension is enough
+romcom game.gba --svg --size 640x480  # fixed size instead of filling the window
+romcom --wrap page.html               # wrap ANY html page into page.svg, no ROM needed
+```
+
+The whole romcom page goes into an `<iframe srcdoc>` inside the SVG's `<foreignObject>`, so it runs exactly like the HTML version. `--wrap` works on old romcom `.html` files or any other self-contained page.
+
+Catch: it only runs when you **open the .svg directly in a browser tab**. Used as an `<img>`, a CSS background, or uploaded somewhere that sanitizes SVGs (most sites do), the scripts get stripped and you just see a black box.
+
 The system comes from the file extension. If the extension is missing or wrong, romcom reads the ROM header to figure it out (NES, N64, GB/GBC, GBA, Genesis).
 
 ## Supported systems
