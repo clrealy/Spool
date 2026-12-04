@@ -31,6 +31,7 @@ spool unpack game.spl                # get the original ROM back (sha1 checked)
 spool loader [--cores snes,gba,n64]  # build SpoolLoader.html (default: every system)
 spool html game.gba [--svg] [--size 640x480]   # one game, one page (.html or .svg)
 spool wrap page.html [--size 640x480]          # wrap any HTML page in an .svg
+spool bundle MyGame/ [-o game.html] [--svg]    # a whole HTML5 game folder (or .zip/.7z) -> one .html
 spool gui [roms...]                  # converter app (needs python3-tk / tk)
 spool --list                         # supported systems
 ```
@@ -50,6 +51,16 @@ spool --list                         # supported systems
 ## File type
 
 `spool-mime.xml` makes file managers call `.spl` files **Spool ROM** (`application/x-spool`). GURT installs it for you. By hand: `xdg-mime install --novendor spool-mime.xml`.
+
+## HTML5 games: spool bundle
+
+`spool bundle MyGame/` packs a whole HTML5 game (a folder with an `index.html`, like what the itch.io app downloads, or a `.zip`/`.7z` of it) into **one .html file** that plays offline.
+
+- Every file of the game goes inside the page (xz'd). The game runs in a frame with a small shim, so its `fetch`, XHR, images, sounds, scripts, CSS, fonts and Web Workers load from inside the file.
+- Libraries the game loads off the internet (jQuery from a CDN, etc.) get downloaded into the bundle, so they work offline too. Trackers and ads are skipped. `--no-download` turns that off.
+- Tested with 2048, Hextris and A Dark Room (sounds and all), fully offline.
+- Won't work: games that need a server (online multiplayer), and engines that need special browser headers (Godot 4 with threads). Unity builds made with gzip/brotli compression and no "decompression fallback" won't load either.
+- `--svg` makes an .svg instead, like `spool html --svg`.
 
 ## Saves, backups and updates
 

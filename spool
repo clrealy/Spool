@@ -14,6 +14,7 @@ spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
   spool html game.sfc            # one .html that plays offline (the old romcom)
   spool html game.gba --svg      # same thing as an .svg (or just -o game.svg)
   spool wrap page.html           # wrap any HTML page in an .svg
+  spool bundle MyGame/           # a whole HTML5 game folder (or .zip) -> one .html
   spool gui                      # the converter as a desktop app (needs python3-tk)
   spool loader                   # build SpoolLoader.html (emulator built in)
   spool --list                   # supported systems
@@ -545,6 +546,251 @@ def build_loader(want, output, game=None, quiet=False, drive=None):
     names = ", ".join(CORE_NAMES.get(s, s) for s in manifest["cores"])
     print(f"✓ {output} ({os.path.getsize(output)/1048576:.1f} MB) works offline for: {names}")
 
+# ── spool bundle: a whole HTML5 game folder -> one .html ────────────────────
+# The page carries every file of the game (xz'd, base64) and runs the game's
+# index.html in an iframe with a small shim: fetch / XHR / img+audio+script src /
+# new Audio / Worker / FontFace / CSS url() get pointed at the files inside.
+BUNDLE_SKIP = {".git", "__MACOSX", ".DS_Store", "Thumbs.db", "desktop.ini", ".itch.toml"}
+MIME = {
+    "html": "text/html", "htm": "text/html", "js": "text/javascript", "mjs": "text/javascript",
+    "css": "text/css", "json": "application/json", "wasm": "application/wasm", "txt": "text/plain",
+    "xml": "application/xml", "svg": "image/svg+xml", "png": "image/png", "jpg": "image/jpeg",
+    "jpeg": "image/jpeg", "gif": "image/gif", "webp": "image/webp", "ico": "image/x-icon",
+    "bmp": "image/bmp", "ogg": "audio/ogg", "oga": "audio/ogg", "mp3": "audio/mpeg", "wav": "audio/wav",
+    "m4a": "audio/mp4", "opus": "audio/ogg", "flac": "audio/flac", "mp4": "video/mp4", "webm": "video/webm",
+    "ogv": "video/ogg", "woff": "font/woff", "woff2": "font/woff2", "ttf": "font/ttf", "otf": "font/otf",
+    "eot": "application/vnd.ms-fontobject", "glsl": "text/plain", "frag": "text/plain", "vert": "text/plain",
+}
+
+BUNDLE_SHIM = r"""(function(){
+var S=parent.__spool; if(!S) return;
+function map(u){ if(u==null) return null; var p=S.resolve(String(u)); return p?S.urlOf(p):null; }
+var of=window.fetch;
+window.fetch=function(input,init){
+  var u=(typeof input==="string"||input instanceof URL)?String(input):(input&&input.url);
+  var p=u&&S.resolve(u);
+  if(p) return Promise.resolve(new Response(S.blobOf(p),{status:200,statusText:"OK",headers:{"Content-Type":S.mime(p)}}));
+  return of.apply(this,arguments);
+};
+var xo=XMLHttpRequest.prototype.open;
+XMLHttpRequest.prototype.open=function(m,u){ var b=map(u); var a=[].slice.call(arguments); if(b) a[1]=b; return xo.apply(this,a); };
+[[window.HTMLImageElement,"src"],[window.HTMLMediaElement,"src"],[window.HTMLScriptElement,"src"],
+ [window.HTMLSourceElement,"src"],[window.HTMLLinkElement,"href"],[window.HTMLIFrameElement,"src"],
+ [window.HTMLEmbedElement,"src"],[window.HTMLObjectElement,"data"],[window.HTMLVideoElement,"poster"],
+ [window.HTMLInputElement,"src"]].forEach(function(x){
+  if(!x[0]) return; var d=Object.getOwnPropertyDescriptor(x[0].prototype,x[1]); if(!d||!d.set) return;
+  Object.defineProperty(x[0].prototype,x[1],{configurable:true,enumerable:d.enumerable,get:d.get,
+    set:function(v){ d.set.call(this,map(v)||v); }});
+});
+var sa=Element.prototype.setAttribute;
+Element.prototype.setAttribute=function(n,v){ if(/^(src|href|data|poster)$/i.test(n)&&!(this instanceof HTMLAnchorElement)){ var b=map(v); if(b) v=b; } return sa.call(this,n,v); };
+var OA=window.Audio;
+if(OA){ var NA=function Audio(u){ var a=new OA(); if(u!==undefined) a.src=u; return a; }; NA.prototype=OA.prototype; window.Audio=NA; }
+var OW=window.Worker;
+if(OW){ var NW=function Worker(u,o){ return new OW(map(u)||u,o); }; NW.prototype=OW.prototype; window.Worker=NW; }
+var OF=window.FontFace;
+if(OF){ var NF=function FontFace(n,src,d){ if(typeof src==="string") src=S.cssUrls(src,S.entryDir); return new OF(n,src,d); }; NF.prototype=OF.prototype; window.FontFace=NF; }
+})();"""
+
+BUNDLE_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title>
+<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}
+iframe{border:0;width:100%;height:100%;display:block}
+#m{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#8a8a8a;font:13px ui-monospace,monospace}
+#m.bad{color:#ff5555}</style></head>
+<body><div id="m">unspooling…</div>
+__XZ__
+<script id="spool-bundle" type="application/x-spool-bundle">__DATA__</script>
+<script>
+(async function(){
+"use strict";
+var M=__MANIFEST__, msg=document.getElementById("m");
+try {
+  var b64=document.getElementById("spool-bundle").textContent.trim();
+  var raw=new Uint8Array(await (await fetch("data:application/octet-stream;base64,"+b64)).arrayBuffer());
+  if(M.z==="xz") raw=new Uint8Array(await new Response(new xzwasm.XzReadableStream(new Blob([raw]).stream())).arrayBuffer());
+  var FS=new Map(); M.files.forEach(function(f){ FS.set(f[0],{off:f[1],len:f[2],mime:f[3],url:null}); });
+  var here=location.href.split("#")[0].split("?")[0]; here=here.slice(0,here.lastIndexOf("/")+1);
+  var entryDir=M.entry.indexOf("/")>=0?M.entry.slice(0,M.entry.lastIndexOf("/")+1):"";
+  function norm(path){ var out=[]; path.split("/").forEach(function(s){ if(s===""||s===".") return; if(s==="..") out.pop(); else out.push(s); }); return out.join("/"); }
+  function resolve(ref,from){
+    if(ref==null) return null; var s=String(ref).trim(); if(!s) return null;
+    if(/^(data|blob|javascript|mailto):/i.test(s)||/^about:blank/i.test(s)) return null;
+    s=s.replace(/^about:(\/\/)?srcdoc\/?/i,"");  // paths a game built from its own (srcdoc) address
+    if(/^[a-z][a-z0-9+.-]*:/i.test(s)){ if(s.indexOf(here)===0) s=s.slice(here.length); else return null; from=""; }
+    s=s.split("#")[0].split("?")[0]; try{ s=decodeURIComponent(s); }catch(e){}
+    s=s.charAt(0)==="/"?norm(s):norm((from==null?entryDir:from)+s);
+    return FS.has(s)?s:null;
+  }
+  function blobOf(p){ var e=FS.get(p); return new Blob([raw.subarray(e.off,e.off+e.len)],{type:e.mime}); }
+  function dirOf(p){ return p.indexOf("/")>=0?p.slice(0,p.lastIndexOf("/")+1):""; }
+  function cssUrls(text,from){
+    return text.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g,function(m,q,u){ var p=resolve(u,from); return p?"url("+urlOf(p)+")":m; })
+               .replace(/@import\s+(['"])([^'"]+)\1/g,function(m,q,u){ var p=resolve(u,from); return p?'@import "'+urlOf(p)+'"':m; });
+  }
+  function urlOf(p){
+    var e=FS.get(p); if(e.url) return e.url;
+    if(e.mime==="text/css"){
+      var t=new TextDecoder().decode(raw.subarray(e.off,e.off+e.len));
+      e.url=URL.createObjectURL(new Blob([cssUrls(t,dirOf(p))],{type:"text/css"}));
+    } else e.url=URL.createObjectURL(blobOf(p));
+    return e.url;
+  }
+  window.__spool={resolve:resolve,urlOf:urlOf,blobOf:blobOf,cssUrls:cssUrls,entryDir:entryDir,mime:function(p){return FS.get(p).mime;}};
+  // the game's own page, with its static links pointed inside + the shim first in <head>
+  var doc=new DOMParser().parseFromString(new TextDecoder().decode(raw.subarray(FS.get(M.entry).off,FS.get(M.entry).off+FS.get(M.entry).len)),"text/html");
+  doc.querySelectorAll("[src],[href],[poster],object[data]").forEach(function(el){
+    if(el.tagName==="A"||el.tagName==="BASE") return;
+    ["src","href","poster","data"].forEach(function(a){ if(!el.hasAttribute(a)) return; var p=resolve(el.getAttribute(a)); if(p) el.setAttribute(a,urlOf(p)); });
+  });
+  doc.querySelectorAll("style").forEach(function(st){ st.textContent=cssUrls(st.textContent,entryDir); });
+  doc.querySelectorAll("[style]").forEach(function(el){ el.setAttribute("style",cssUrls(el.getAttribute("style"),entryDir)); });
+  doc.querySelectorAll("base").forEach(function(b){ b.remove(); });
+  var shim=doc.createElement("script"); shim.textContent=__SHIM__;
+  doc.head.insertBefore(shim,doc.head.firstChild);
+  if(doc.title) document.title=doc.title;
+  var fr=document.createElement("iframe");
+  fr.setAttribute("allow","fullscreen *; gamepad *; autoplay *; clipboard-write *");
+  fr.srcdoc="<!DOCTYPE html>"+doc.documentElement.outerHTML;
+  fr.onload=function(){ try{ fr.contentWindow.focus(); }catch(e){} };
+  document.body.appendChild(fr); msg.remove();
+} catch(e){ msg.textContent="couldn't unspool this game: "+e.message; msg.className="bad"; console.error(e); }
+})();
+</script>
+</body></html>
+"""
+
+def read_game(path):
+    """folder or .zip of an HTML5 game -> {relative path: bytes}"""
+    files = {}
+    if os.path.isdir(path):
+        for dp, dns, fns in os.walk(path):
+            dns[:] = [d for d in dns if d not in BUNDLE_SKIP]
+            for fn in fns:
+                if fn in BUNDLE_SKIP: continue
+                full = os.path.join(dp, fn)
+                with open(full, "rb") as f:
+                    files[os.path.relpath(full, path).replace(os.sep, "/")] = f.read()
+    elif os.path.isfile(path) and archive_kind(path) == "zip":
+        with zipfile.ZipFile(path) as z:
+            for n in z.namelist():
+                if n.endswith("/") or any(part in BUNDLE_SKIP for part in n.split("/")): continue
+                files[n] = z.read(n)
+    elif os.path.isfile(path) and archive_kind(path) in ("7z", "rar"):
+        with tempfile.TemporaryDirectory(prefix="spool-") as tmp:
+            r = subprocess.run([sevenzip(), "x", "-y", "-bso0", "-bsp0", f"-o{tmp}", path], capture_output=True, text=True)
+            if r.returncode != 0: die(f"7-Zip couldn't open {os.path.basename(path)}")
+            return read_game(tmp)
+    else:
+        die(f"{path}: give me the game's folder (or its .zip)")
+    if not files: die("that game folder is empty")
+    # a zip that wraps everything in one top folder: drop that folder
+    tops = {n.split("/")[0] for n in files}
+    if len(tops) == 1 and all("/" in n for n in files):
+        pre = tops.pop() + "/"
+        files = {n[len(pre):]: b for n, b in files.items()}
+    return files
+
+TRACKERS = ("googletagmanager.", "google-analytics.", "googlesyndication.", "doubleclick.", "adservice.",
+            "facebook.net", "hotjar.", "clarity.ms", "adsbygoogle", "/gtag/", "analytics")
+
+def grab_externals(files, entry, say=print):
+    """download libraries the page pulls off the internet (jQuery from a CDN, etc.) into the bundle,
+    so the game also works offline. Trackers/ads are skipped. Returns how many got pulled in."""
+    import re, urllib.request
+    from urllib.parse import urlsplit
+    html = files[entry].decode("utf-8", "replace")
+    got, failed = [0], []
+
+    def localize(url):
+        full = "https:" + url if url.startswith("//") else url
+        if any(t in full for t in TRACKERS): return None
+        u = urlsplit(full)
+        local = "_spool_ext/" + u.netloc + (u.path if u.path and u.path != "/" else "/index")
+        if u.query: local += "_" + hashlib.sha1(u.query.encode()).hexdigest()[:8] + os.path.splitext(u.path)[1]
+        if local not in files:
+            try:
+                req = urllib.request.Request(full, headers={"User-Agent": "spool"})
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    files[local] = r.read()
+                got[0] += 1
+            except Exception as e:
+                failed.append(f"{full} ({e.__class__.__name__})")
+                return None
+        return os.path.relpath(local, os.path.dirname(entry) or ".").replace(os.sep, "/")
+
+    url_attr = re.compile(r"""(\b(?:src|href)\s*=\s*)(["'])((?:https?:)?//[^"']+)\2""", re.I)
+    def fix_tag(m):
+        tag = m.group(0)
+        low = tag.lower()
+        if low.startswith("<link") and not re.search(r"rel\s*=\s*[\"']?stylesheet", low):
+            return tag  # only stylesheets, not icons / preconnects / canonical links
+        def one(a):
+            rel = localize(a.group(3))
+            return f"{a.group(1)}{a.group(2)}{rel}{a.group(2)}" if rel else a.group(0)
+        return url_attr.sub(one, tag)
+    html = re.sub(r"<(?:script|link)\b[^>]*>", fix_tag, html, flags=re.I)
+    files[entry] = html.encode("utf-8")
+    if got[0]: say(f"  pulled in {got[0]} online librar{'y' if got[0] == 1 else 'ies'} so it works offline")
+    for f in failed: say(f"! couldn't download {f}: that part will still need internet")
+    return got[0]
+
+def find_entry(files, entry=None):
+    if entry:
+        entry = entry.replace("\\", "/").lstrip("./")
+        if entry not in files: die(f"no {entry} in that game")
+        return entry
+    for cand in ("index.html", "index.htm"):
+        if cand in files: return cand
+    htmls = sorted((n for n in files if n.lower().endswith((".html", ".htm"))), key=lambda n: (n.count("/"), len(n)))
+    if not htmls: die("no .html page in that game, is it an HTML5 game?")
+    return htmls[0]
+
+def xz_script():
+    """the xz decoder that ships inside loader-template.html"""
+    with open(find_template(), encoding="utf-8") as f:
+        t = f.read()
+    i = t.index("<script>/* xzwasm"); j = t.index("</script>", i) + len("</script>")
+    return t[i:j]
+
+def cmd_bundle(a):
+    import base64
+    files = read_game(a.game)
+    entry = find_entry(files, a.entry)
+    if not a.no_download: grab_externals(files, entry)
+    total = sum(len(b) for b in files.values())
+    if total > 200 << 20:
+        print(f"! {total/1048576:.0f} MB of game in one page: browsers may struggle to load it")
+    blob = bytearray(); table = []
+    for n in sorted(files):
+        b = files[n]
+        table.append([n, len(blob), len(b), MIME.get(os.path.splitext(n)[1].lstrip(".").lower(), "application/octet-stream")])
+        blob += b
+    how = a.compress or "xz"
+    if how == "xz" and worth_compressing(bytes(blob[:8 << 20])):
+        if total > 32 << 20: print(f"  xz-ing {total/1048576:.0f} MB…")
+        body = compress(bytes(blob), "xz")
+        if len(body) >= len(blob): body, how = bytes(blob), "none"
+    else:
+        body, how = bytes(blob), "none"
+    title = a.title or os.path.splitext(os.path.basename(os.path.normpath(a.game)))[0].replace("_", " ")
+    manifest = json.dumps({"entry": entry, "z": how, "files": table}, separators=(",", ":")).replace("</", "<\\/")
+    import html as _h
+    page = (BUNDLE_PAGE.replace("__TITLE__", _h.escape(title))
+            .replace("__XZ__", xz_script() if how == "xz" else "")
+            .replace("__MANIFEST__", manifest)
+            .replace("__SHIM__", json.dumps(BUNDLE_SHIM).replace("</", "<\\/"))
+            .replace("__DATA__", base64.b64encode(body).decode()))
+    svg = a.svg or (a.output or "").lower().endswith(".svg")
+    base = os.path.normpath(a.game)
+    out = a.output or (os.path.splitext(base)[0] if os.path.isfile(base) else base) + (".svg" if svg else ".html")
+    with open(out, "w", encoding="utf-8") as f:
+        f.write(to_svg(page, title, *(parse_size(a.size) if a.size else (None, None))) if svg else page)
+    print(f"✓ {len(files)} files ({total/1048576:.1f} MB, entry {entry}) → {out} ({os.path.getsize(out)/1048576:.1f} MB, {how})")
+
+
 # ── spool gui: the converter as a desktop app (Tk, ships with python3-tk) ────
 def guess_core(path):
     """best guess at a ROM's system without dying, for the GUI list"""
@@ -815,6 +1061,13 @@ def main():
     h.add_argument("--compress", choices=COMPRESSORS, default="xz", help="default xz (smallest)")
     h.add_argument("--svg", action="store_true", help="make an .svg instead of an .html (or just -o game.svg)")
     h.add_argument("--size", help="fixed SVG size, like 640x480 (default: fills the window)")
+    bu = sub.add_parser("bundle", help="a whole HTML5 game folder (or .zip) -> one playable .html")
+    bu.add_argument("game", help="the game's folder, or a .zip of it")
+    bu.add_argument("-o", "--output"); bu.add_argument("--title")
+    bu.add_argument("--entry", help="the page to start from (default: index.html)")
+    bu.add_argument("--compress", choices=("xz", "none"), default="xz")
+    bu.add_argument("--no-download", action="store_true", help="don't pull in libraries the game loads off the internet")
+    bu.add_argument("--svg", action="store_true"); bu.add_argument("--size")
     wr = sub.add_parser("wrap", help="wrap any existing .html into an .svg, no ROM needed")
     wr.add_argument("page"); wr.add_argument("-o", "--output"); wr.add_argument("--title")
     wr.add_argument("--size", help="fixed SVG size, like 640x480")
@@ -839,7 +1092,7 @@ def main():
             exts = ", ".join(["." + e for e, cc in EXT_CORES.items() if cc == c] + ([".bin"] if c == "psx" else []))
             print(f"  {c:<10} {n:<24} {exts}")
         return
-    {"pack": cmd_pack, "info": cmd_info, "unpack": cmd_unpack, "loader": cmd_loader, "html": cmd_html, "wrap": cmd_wrap, "gui": cmd_gui}.get(a.cmd, lambda _: ap.print_help())(a)
+    {"pack": cmd_pack, "info": cmd_info, "unpack": cmd_unpack, "loader": cmd_loader, "html": cmd_html, "wrap": cmd_wrap, "gui": cmd_gui, "bundle": cmd_bundle}.get(a.cmd, lambda _: ap.print_help())(a)
 
 if __name__ == "__main__":
     main()
