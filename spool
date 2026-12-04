@@ -8,6 +8,7 @@ spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
   spool pack game.cue            # PS1: the .cue and every .bin it lists go in one .spl
   spool pack game.chd            # PS1 as one CHD file (smallest, recommended)
   spool pack game.zip            # zipped ROMs/discs work too, spool finds the game inside
+  spool pack game.7z             # .7z / .rar too (needs 7-Zip installed)
   spool info game.spl            # what's inside
   spool unpack game.spl          # get the original ROM back (sha1 checked)
   spool html game.sfc            # one .html that plays offline (the old romcom)
@@ -25,7 +26,7 @@ spool: turns a ROM you own into a .spl file that SpoolLoader.html plays.
             The payload is the ROM itself, or for a multi-file disc (.cue + .bins, .m3u)
             an uncompressed zip of them ("file" ends in .zip, "files" lists what's inside).
 """
-import argparse, hashlib, io, json, lzma, os, struct, sys, tempfile, zipfile, zlib
+import argparse, hashlib, io, json, lzma, os, shutil, struct, subprocess, sys, tempfile, zipfile, zlib
 
 MAGIC = b"SPOOL\x01"
 VERSION = 1
@@ -159,9 +160,42 @@ def zip_main(names):
     die("this zip has more than one game in it: " + ", ".join(os.path.basename(r) for r in roms[:6])
         + ". Unzip it and pack them one at a time")
 
+SEVENZIP_MAGIC = b"7z\xbc\xaf\x27\x1c"
+
+def archive_kind(path):
+    """zip / 7z / rar by what's inside the file, not the name (renamed archives are common)"""
+    with open(path, "rb") as f:
+        m = f.read(8)
+    if m[:6] == SEVENZIP_MAGIC: return "7z"
+    if m[:4] == b"Rar!": return "rar"
+    if m[:2] == b"PK": return "zip"
+    return None
+
+def sevenzip():
+    for n in ("7z", "7zz", "7za"):
+        if shutil.which(n): return shutil.which(n)
+    die("this is a 7z/rar archive and spool needs 7-Zip to open it: "
+        "install p7zip-full (Debian/Ubuntu/Linux Lite), p7zip (Fedora/Rocky, from EPEL) or 7zip (Arch)")
+
+def sevenzip_names(path):
+    """file list of a 7z/rar without extracting it"""
+    r = subprocess.run([sevenzip(), "l", "-ba", "-slt", path], capture_output=True, text=True)
+    if r.returncode != 0: return []
+    names, cur, folder = [], None, False
+    for line in r.stdout.splitlines() + [""]:
+        if line.startswith("Path = "): cur = line[7:]
+        elif line.startswith("Folder = "): folder = line[9:].strip() == "+"
+        elif not line.strip() and cur is not None:
+            if not folder: names.append(cur)
+            cur, folder = None, False
+    return names
+
 def peek_zip_core(path):
     """the GUI's guess for a zip, without extracting it"""
     try:
+        if archive_kind(path) in ("7z", "rar"):
+            main = zip_main(sevenzip_names(path))
+            return EXT_CORES.get(os.path.splitext(main)[1].lstrip(".").lower()) if main else None
         with zipfile.ZipFile(path) as z:
             names = [n for n in z.namelist() if not n.endswith("/")]
             main = zip_main(names)
@@ -188,6 +222,29 @@ def make_spl(rom_path, core=None, title=None, how="xz", say=print):
     if not os.path.isfile(rom_path): die(f"not found: {rom_path}")
     if how not in COMPRESSORS: die(f"--compress must be one of {', '.join(COMPRESSORS)}")
     ext = os.path.splitext(rom_path)[1].lstrip(".").lower()
+    kind = archive_kind(rom_path) if ext in ("zip", "7z", "rar") else None
+    if kind in ("7z", "rar"):
+        with tempfile.TemporaryDirectory(prefix="spool-") as tmp:
+            raw = os.path.join(tmp, "x"); flat = os.path.join(tmp, "flat")
+            os.makedirs(flat)
+            say(f"  opening the {kind} with 7-Zip…")
+            r = subprocess.run([sevenzip(), "x", "-y", "-bso0", "-bsp0", f"-o{raw}", rom_path],
+                               capture_output=True, text=True)
+            if r.returncode != 0:
+                err = (r.stderr or r.stdout).strip().splitlines()
+                hint = " (your 7z can't do rar: install 7zip / p7zip-rar)" if kind == "rar" else ""
+                die(f"7-Zip couldn't open {os.path.basename(rom_path)}{hint}: {err[-1] if err else 'unknown error'}")
+            names = []
+            for dp, _, fs in os.walk(raw):  # flatten, so a .cue finds its .bins
+                for fn in fs:
+                    dest = os.path.join(flat, fn)
+                    if os.path.exists(dest): die(f"two files called {fn} in that archive, extract it by hand")
+                    shutil.move(os.path.join(dp, fn), dest); names.append(fn)
+            main = zip_main(names)
+            if not main: die("no ROM or disc found in that archive (see --list for what spool knows)")
+            stem = os.path.splitext(os.path.basename(rom_path))[0].replace("_", " ").strip()
+            say(f"  unpacked {len(names)} file(s), packing {main}")
+            return make_spl(os.path.join(flat, main), core, title or stem, how, say)
     if ext == "zip":
         try:
             zf = zipfile.ZipFile(rom_path)
@@ -216,7 +273,7 @@ def make_spl(rom_path, core=None, title=None, how="xz", say=print):
             stem = os.path.splitext(os.path.basename(rom_path))[0].replace("_", " ").strip()
             say(f"  unzipped {len(names)} file(s), packing {os.path.basename(main)}")
             return make_spl(os.path.join(tmp, os.path.basename(main)), core, title or stem, how, say)
-    if ext in ("7z", "rar"): die(f"spool can't open .{ext} yet, extract it first (zips work)")
+    if ext in ("7z", "rar"): die(f"{os.path.basename(rom_path)} isn't a working {ext} file")
     if ext == "spl": die("that's already a .spl 💀")
     if ext in DISC and not core:
         die(f".{ext} isn't supported (PS1 is: .chd, .cue/.bin, .pbp, .m3u). See --list")
@@ -492,7 +549,7 @@ def build_loader(want, output, game=None, quiet=False, drive=None):
 def guess_core(path):
     """best guess at a ROM's system without dying, for the GUI list"""
     ext = os.path.splitext(path)[1].lstrip(".").lower()
-    if ext == "zip": return peek_zip_core(path)
+    if ext in ("zip", "7z", "rar"): return peek_zip_core(path)
     if ext in EXT_CORES: return EXT_CORES[ext]
     try:
         with open(path, "rb") as f:
@@ -588,7 +645,7 @@ def cmd_gui(a):
             if os.path.isfile(p) and p not in roms: roms.append(p)
         refresh()
 
-    exts = " ".join("*." + e for e in list(EXT_CORES) + ["bin", "zip"])
+    exts = " ".join("*." + e for e in list(EXT_CORES) + ["bin", "zip", "7z", "rar"])
     btns = ttk.Frame(conv); btns.pack(fill="x")
     ttk.Button(btns, text="Add ROMs…", command=lambda: add(filedialog.askopenfilenames(
         title="Pick ROMs", filetypes=[("ROMs", exts), ("Everything", "*")]))).pack(side="left")

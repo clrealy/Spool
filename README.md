@@ -25,6 +25,7 @@ spool pack game.gba [-o x.spl] [--title "Name"] [--core segaMD] [--compress xz|d
 spool pack game.cue                  # PS1: the .cue + every .bin it lists, one .spl
 spool pack game.chd                  # PS1 as one CHD (smallest)
 spool pack game.zip                  # zipped ROMs and discs work, spool finds the game inside
+spool pack game.7z                   # .7z / .rar too (needs 7-Zip: p7zip-full / p7zip / 7zip)
 spool info game.spl                  # what's inside
 spool unpack game.spl                # get the original ROM back (sha1 checked)
 spool loader [--cores snes,gba,n64]  # build SpoolLoader.html (default: every system)
