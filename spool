@@ -192,15 +192,27 @@ def make_spl(rom_path, core=None, title=None, how="xz", say=print):
         try:
             zf = zipfile.ZipFile(rom_path)
         except zipfile.BadZipFile:
-            die(f"{os.path.basename(rom_path)} isn't a working zip")
+            with open(rom_path, "rb") as f:
+                magic = f.read(512)
+            what = ("it's really a .7z (extract it with 7z x, then pack what's inside)" if magic[:6] == b"7z\xbc\xaf\x27\x1c" else
+                    "it's really a .rar (extract it first, then pack what's inside)" if magic[:4] == b"Rar!" else
+                    "it's a webpage, not a zip: the download broke, grab it again" if b"<html" in magic.lower() or b"<!doctype" in magic.lower() else
+                    "it's cut off or broken: the download probably didn't finish" if magic[:2] == b"PK" else
+                    "it's not a zip inside, even though it's named .zip")
+            die(f"{os.path.basename(rom_path)} won't open: {what}")
         with zf, tempfile.TemporaryDirectory(prefix="spool-") as tmp:
             names = [n for n in zf.namelist() if not n.endswith("/")]
             main = zip_main(names)
             if not main: die("no ROM or disc found in that zip (see --list for what spool knows)")
             # everything goes flat into tmp (basename only: no ../ tricks), so a .cue finds its .bins
             for n in names:
-                with zf.open(n) as src, open(os.path.join(tmp, os.path.basename(n)), "wb") as dst:
-                    while chunk := src.read(1 << 20): dst.write(chunk)
+                try:
+                    with zf.open(n) as src, open(os.path.join(tmp, os.path.basename(n)), "wb") as dst:
+                        while chunk := src.read(1 << 20): dst.write(chunk)
+                except NotImplementedError:  # Deflate64 / LZMA / bzip2 entries python's zipfile can't read
+                    die(f"{os.path.basename(rom_path)} uses a zip compression spool can't read. Unzip it (unzip or 7z x) and pack what's inside")
+                except zipfile.BadZipFile as e:
+                    die(f"{os.path.basename(rom_path)} is damaged ({e}). Re-download it")
             stem = os.path.splitext(os.path.basename(rom_path))[0].replace("_", " ").strip()
             say(f"  unzipped {len(names)} file(s), packing {os.path.basename(main)}")
             return make_spl(os.path.join(tmp, os.path.basename(main)), core, title or stem, how, say)
