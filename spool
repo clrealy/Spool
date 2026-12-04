@@ -792,8 +792,25 @@ def cmd_bundle(a):
 
 
 # ── spool gui: the converter as a desktop app (Tk, ships with python3-tk) ────
+def is_html5_game(path):
+    """a folder (or zip) holding a web game: has an .html page and no ROM/disc"""
+    try:
+        if os.path.isdir(path):
+            for dp, _, fs in os.walk(path):
+                if any(f.lower().endswith((".html", ".htm")) for f in fs): return True
+            return False
+        if archive_kind(path) == "zip":
+            with zipfile.ZipFile(path) as z:
+                names = z.namelist()
+                return any(n.lower().endswith((".html", ".htm")) for n in names) and not zip_main(names)
+    except (OSError, zipfile.BadZipFile, SystemExit):
+        pass
+    return False
+
 def guess_core(path):
     """best guess at a ROM's system without dying, for the GUI list"""
+    if os.path.isdir(path) or (path.lower().endswith(".zip") and is_html5_game(path)):
+        return "html5" if is_html5_game(path) else None
     ext = os.path.splitext(path)[1].lstrip(".").lower()
     if ext in ("zip", "7z", "rar"): return peek_zip_core(path)
     if ext in EXT_CORES: return EXT_CORES[ext]
@@ -871,9 +888,12 @@ def cmd_gui(a):
 
     def row(p):
         c = guess_core(p)
-        sysname = CORE_NAMES.get(c, c) if c else "?? pick a system"
-        size = os.path.getsize(p)
-        if c == "psx" and not p.lower().endswith(".zip"):  # a .cue is tiny, count the whole disc
+        sysname = "HTML5 game" if c == "html5" else CORE_NAMES.get(c, c) if c else "?? pick a system"
+        if os.path.isdir(p):
+            size = sum(os.path.getsize(os.path.join(dp, f)) for dp, _, fs in os.walk(p) for f in fs)
+        else:
+            size = os.path.getsize(p)
+        if c == "psx" and not p.lower().endswith(".zip") and not os.path.isdir(p):  # a .cue is tiny, count the whole disc
             try: size = sum(os.path.getsize(f) for f in disc_files(p))
             except SystemExit: sysname = "PlayStation (files missing)"
         return f"{os.path.basename(p):<44.44} {sysname:<20} {size/1048576:6.1f} MB"
@@ -888,7 +908,7 @@ def cmd_gui(a):
     def add(paths):
         for p in paths:
             p = os.path.abspath(p)
-            if os.path.isfile(p) and p not in roms: roms.append(p)
+            if (os.path.isfile(p) or os.path.isdir(p)) and p not in roms: roms.append(p)
         refresh()
 
     exts = " ".join("*." + e for e in list(EXT_CORES) + ["bin", "zip", "7z", "rar"])
@@ -898,6 +918,12 @@ def cmd_gui(a):
     def remove():
         for i in reversed(lb.curselection()): roms.pop(i)
         refresh()
+    def add_folder():
+        d = filedialog.askdirectory(title="Pick an HTML5 game folder (the one with index.html)")
+        if not d: return
+        if not is_html5_game(d): say(f"✗ no .html page in {os.path.basename(d)}, that doesn't look like an HTML5 game", "bad"); return
+        add([d])
+    ttk.Button(btns, text="Add game folder…", command=add_folder).pack(side="left", padx=(6, 0))
     ttk.Button(btns, text="Remove", command=remove).pack(side="left", padx=6)
     ttk.Button(btns, text="Clear", command=lambda: (roms.clear(), refresh())).pack(side="left")
     count = tk.StringVar(); ttk.Label(btns, textvariable=count, style="Dim.TLabel").pack(side="right")
@@ -1007,11 +1033,17 @@ def cmd_gui(a):
             ok = 0
             for i, p in enumerate(items):
                 q.put(("prog", i, len(items)))
-                name = os.path.splitext(os.path.basename(p))[0] + "." + m
-                out = os.path.join(outdir or os.path.dirname(p), name)
-                say(f"→ {os.path.basename(p)}")
+                game = guess_core(p) == "html5"
+                ext = ("svg" if m == "svg" else "html") if game else m  # web games can't be .spl, they become a page
+                stem = os.path.basename(os.path.normpath(p)) if os.path.isdir(p) else os.path.splitext(os.path.basename(p))[0]
+                out = os.path.join(outdir or os.path.dirname(os.path.normpath(p)), stem + "." + ext)
+                say(f"→ {stem}" + (" (HTML5 game, bundling into one page)" if game else ""))
                 try:
-                    if m == "spl":
+                    if game:
+                        cmd_bundle(argparse.Namespace(game=p, output=out, title=title, entry=None,
+                                                      compress="none" if how == "none" else "xz",
+                                                      svg=(m == "svg"), size=sizev.get().strip() or None, no_download=False))
+                    elif m == "spl":
                         cmd_pack(argparse.Namespace(rom=p, output=out, core=force, title=title, compress=how))
                     else:
                         cmd_html(argparse.Namespace(rom=p, output=out, core=force, title=title, compress=how,
